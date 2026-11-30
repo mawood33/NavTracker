@@ -52,8 +52,11 @@ was not found; the poll treats it as an empty page.
 
 ```json
 {
-  "roomFilter": {"<domainId>": {"properties": ["<roomName>"]}},
-  "timeFilter": {"startDateTime": "...", "endDateTime": "..."},
+  "roomFilter": {"<domainId>": ["<roomName>"]},
+  "timeFilter": {
+    "startDateTime": "YYYY-MM-DDTHH:MM:SSZ",
+    "endDateTime": "YYYY-MM-DDTHH:MM:SSZ"
+  },
   "limit": 100,
   "cursor": "<previous nextCursorMark>",
   "includePrivateRooms": true,
@@ -61,12 +64,16 @@ was not found; the poll treats it as an empty page.
 }
 ```
 
-`roomFilter` maps a domain id to a DomainFilterDetail. An empty
-`properties` array means every room in that domain. `limit` is 1..1000
-(default 100). Pass `nextCursorMark` back as `cursor`. Stop when it
-repeats or is `*`. Reuse the returned `searchTimeFilter` on the next page.
-`CHAT_SURFER_BACKFILL_MINUTES` is the startup lookback. `0` skips search.
-The same call is the REST failover path when the websocket is down.
+`roomFilter` maps a domain id to an array of room names
+(`ChatMessageSearchCriteriaDomainFilterSchema`). An empty array means
+every room in that domain. A value shaped as `{"properties": ["room"]}`
+is a field validation error (HTTP 400). `limit` is 1..1000 (default 100).
+Times are UTC `YYYY-MM-DDTHH:MM:SSZ`. The schema type is `date-time`;
+fractional seconds are not required. Pass `nextCursorMark` back as
+`cursor`. Stop when it repeats or is `*`. Reuse the returned
+`searchTimeFilter` on the next page. `CHAT_SURFER_BACKFILL_MINUTES` is
+the startup lookback. `0` skips search. The same call is the REST
+failover path when the websocket is down.
 
 ## ChatMessage
 
@@ -95,8 +102,19 @@ point. A point that disagrees with the parsed position beyond
 
 ## WebSocket
 
-STOMP 1.2. Send a heart-beat at least every 15 seconds and accept server
-heart-beats. A heart-beat is a newline. Topics:
+STOMP 1.2 on the native websocket `wss://<host>/ws/connect`. The handshake
+sends the `Api-Key` header and the NPE client certificate. The key is not
+a query parameter. The client offers subprotocols `v12.stomp`, `v11.stomp`,
+and `v10.stomp`. STOMP frames are WebSocket text messages. A binary frame
+is not a command, and a server that only reads text will accept the socket
+and never answer `CONNECT`.
+
+Send a heart-beat at least every 15 seconds and accept server heart-beats.
+A heart-beat is a newline. This client sends one after 10 seconds of
+silence so it stays inside that limit. A newline that arrives before
+`CONNECTED` is a heart-beat, not a rejected `CONNECT`. A failure is logged
+at WARNING with the exception type, the message, and the close code and
+reason when the peer sends them. Topics:
 
 - `/topic/chat-messages-room/{domainId}/{roomName}`
 - `/topic/chat-messages-domain/{domainId}`
@@ -106,7 +124,9 @@ heart-beats. A heart-beat is a newline. Topics:
 `CHAT_SURFER_INGEST_MODE` is `websocket` (default) or `poll`. Websocket
 failures back off, then REST polling runs while a probe tries the socket
 again. `poll` never opens the socket. The API key and client certificate
-are on the websocket handshake.
+are on the websocket handshake. `/health` `ingest.chat.mode` is `disabled`
+when reads are off, `websocket` while the socket is the source, and `poll`
+after failover or when the mode is `poll`.
 
 ## Data spill
 
@@ -138,6 +158,8 @@ rejected body is a warning only. The request used here is keyword search on
 
 ## Errors
 
-Error bodies are `{classification, code, message, fieldErrors[]}`. Logs
-record the status, `code`, and `message`. They do not record the API key,
-the certificate, or `fieldErrors`.
+Error bodies are `{classification, code, message, fieldErrors[]}`. Each
+field error has `fieldName`, `message`, `messageCode`, and `rejectedValue`.
+Logs record the status, `code`, `message`, and `fieldName` / `message` /
+`messageCode`. They do not record `rejectedValue`, the API key, or the
+certificate. A search 400 is also on the backfill line as `field_errors=`.

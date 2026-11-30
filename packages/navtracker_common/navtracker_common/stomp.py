@@ -2,6 +2,8 @@
 
 ChatSurfer expects a heart-beat at least every 15 seconds and sends its
 own. A heart-beat on the wire is a single newline. Frames end with NUL.
+Callers send the encoded frame as a WebSocket text message. The default
+heart-beat is 10 seconds so a send still lands inside that 15 second limit.
 """
 
 from dataclasses import dataclass
@@ -23,7 +25,7 @@ def encode_frame(command: str, headers: dict[str, str], body: str = "") -> bytes
     return text.encode("utf-8") + b"\x00"
 
 
-def connect_frame(host: str, heartbeat_ms: int = 15000) -> bytes:
+def connect_frame(host: str, heartbeat_ms: int = 10000) -> bytes:
     return encode_frame(
         "CONNECT",
         {

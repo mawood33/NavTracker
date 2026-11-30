@@ -319,10 +319,11 @@ class IngestService:
             except ChatReadError as exc:
                 if exc.kind != "rate":
                     logger.warning(
-                        "ChatSurfer backfill failed status=%s path=%s room=%s",
+                        "ChatSurfer backfill failed status=%s path=%s room=%s field_errors=%s",
                         exc.status_code,
                         exc.path,
                         room,
+                        exc.field_errors,
                     )
                 return
             raw = page.get("messages", [])

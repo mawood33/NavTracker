@@ -113,11 +113,13 @@ class ChatReadError(Exception):
         status_code: int | None = None,
         path: str = "",
         kind: str = "unavailable",
+        field_errors: str = "",
     ) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.path = path
         self.kind = kind
+        self.field_errors = field_errors
 
 
 @dataclass(frozen=True)
@@ -386,8 +388,10 @@ class ChatSurferApiClient:
             "startDateTime": _iso(start),
             "endDateTime": _iso(end),
         }
+        # roomFilter values are arrays of room names. A DomainFilterDetail
+        # object ({"properties": [...]}) is a field validation error (HTTP 400).
         payload: dict[str, object] = {
-            "roomFilter": {self.domain_id: {"properties": [room_name]}},
+            "roomFilter": {self.domain_id: [room_name]},
             "timeFilter": window,
             "limit": page,
             "includePrivateRooms": include_private,
@@ -471,12 +475,13 @@ class ChatSurferApiClient:
                     json_body=_room_search_body(room),
                 )
                 if response.status_code == 404 or not response.is_success:
-                    code, message = _error_fields(response)
+                    code, message, fields = _error_fields(response)
                     logger.warning(
-                        "ChatSurfer room check status=%s code=%s message=%s",
+                        "ChatSurfer room check status=%s code=%s message=%s field_errors=%s",
                         response.status_code,
                         code,
                         message,
+                        fields,
                     )
                     continue
                 body = _json_object(response, ROOM_SEARCH_PATH)
@@ -552,19 +557,21 @@ class ChatSurferApiClient:
     def _raise_for_status(self, response: httpx.Response, path: str) -> None:
         if response.is_success:
             return
-        code, message = _error_fields(response)
+        code, message, fields = _error_fields(response)
         logger.error(
-            "ChatSurfer request failed status=%s code=%s path=%s message=%s",
+            "ChatSurfer request failed status=%s code=%s path=%s message=%s field_errors=%s",
             response.status_code,
             code,
             path,
             message,
+            fields,
         )
         raise ChatReadError(
             f"ChatSurfer HTTP {response.status_code} code={code}",
             status_code=response.status_code,
             path=path,
             kind="http",
+            field_errors=fields,
         )
 
     def _note_rate(self, response: httpx.Response) -> None:
@@ -663,12 +670,13 @@ class ChatSurferApiClient:
             except ValueError:
                 body = None
             return {"data": body, "rate_limit": rate}
-        code, message = _error_fields(response)
+        code, message, fields = _error_fields(response)
         logger.error(
-            "ChatSurfer publish failed status=%s code=%s message=%s",
+            "ChatSurfer publish failed status=%s code=%s message=%s field_errors=%s",
             response.status_code,
             code,
             message,
+            fields,
         )
         raise PublicationError(
             f"ChatSurfer HTTP {response.status_code} code={code}"
@@ -759,20 +767,43 @@ def _json_object(response: httpx.Response, path: str) -> object:
         ) from None
 
 
-def _error_fields(response: httpx.Response) -> tuple[object, str]:
+def _error_fields(response: httpx.Response) -> tuple[object, str, str]:
     if not response.content:
-        return response.status_code, ""
+        return response.status_code, "", ""
     try:
         body = response.json()
     except ValueError:
-        return response.status_code, ""
+        return response.status_code, "", ""
     if not isinstance(body, dict):
-        return response.status_code, ""
+        return response.status_code, "", ""
     code = body.get("code", response.status_code)
     message = body.get("message", "")
     if not isinstance(message, str):
         message = ""
-    return code, message
+    return code, message, _field_error_text(body.get("fieldErrors"))
+
+
+def _field_error_text(value: object) -> str:
+    """Field name, message, and message code. ``rejectedValue`` is omitted.
+
+    A rejected value can be a secret the caller sent. The name and message
+    are enough to see which search field ChatSurfer refused.
+    """
+
+    if not isinstance(value, list):
+        return ""
+    parts: list[str] = []
+    for item in value:
+        if not isinstance(item, dict):
+            continue
+        name = item.get("fieldName", "")
+        message = item.get("message", "")
+        code = item.get("messageCode", "")
+        name_text = name if isinstance(name, str) else ""
+        message_text = message if isinstance(message, str) else ""
+        code_text = code if isinstance(code, str) else ""
+        parts.append(f"{name_text}: {message_text} [{code_text}]")
+    return "; ".join(parts)
 
 
 def _header_int(response: httpx.Response, name: str) -> int | None:

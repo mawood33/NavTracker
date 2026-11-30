@@ -70,8 +70,11 @@ async def run_chat_ingest(
             failures = 0
         except ChatConnectionError as exc:
             failures += 1
-            logger.warning("ChatSurfer websocket failure attempt=%s", failures)
-            logger.debug("ChatSurfer websocket failure detail: %s", exc)
+            logger.warning(
+                "ChatSurfer websocket failure attempt=%s reason=%s",
+                failures,
+                exc,
+            )
             if failures >= policy.max_attempts:
                 logger.info(
                     "Ingestion mode switch: websocket -> poll after %s "
@@ -156,8 +159,8 @@ async def _poll_until_socket_recovers(
                 clock,
                 require_healthy=True,
             )
-        except ChatConnectionError:
-            logger.warning("ChatSurfer websocket probe failed")
+        except ChatConnectionError as exc:
+            logger.warning("ChatSurfer websocket probe failed reason=%s", exc)
             continue
         logger.info(
             "Ingestion mode switch: poll -> websocket; "

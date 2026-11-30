@@ -1,7 +1,10 @@
 """STOMP 1.2 over the ChatSurfer native websocket.
 
-The handshake sends the ``Api-Key`` header and the NPE client certificate.
-Topics follow ChatSurfer REST API 4.24.0. SockJS is not required.
+The handshake sends the ``Api-Key`` header (not a query parameter) and the
+NPE client certificate, and offers STOMP subprotocols ``v12.stomp``,
+``v11.stomp``, and ``v10.stomp``. Frames are WebSocket text messages.
+A binary frame is not a STOMP command. Topics follow ChatSurfer REST API
+4.24.0. SockJS is not required.
 """
 
 import asyncio
@@ -13,6 +16,7 @@ from collections.abc import Callable
 from urllib.parse import quote, urlparse
 
 import websockets
+from websockets.typing import Subprotocol
 
 from analytics.application.ports import ChatConnectionError
 from navtracker_common.chatsurfer import ChatRoomMessage, ChatSurferApiClient
@@ -20,9 +24,36 @@ from navtracker_common.stomp import StompFrame, connect_frame, decode_frames, su
 
 logger = logging.getLogger(__name__)
 
-HEARTBEAT = b"\n"
-HEARTBEAT_SECONDS = 15.0
+HEARTBEAT = "\n"
+# ChatSurfer closes a client that does not heart-beat within 15 seconds.
+# Send sooner than that so a slow loop still meets the limit.
+HEARTBEAT_INTERVAL_SECONDS = 10.0
 CONNECT_TIMEOUT_SECONDS = 15.0
+STOMP_SUBPROTOCOLS = (
+    Subprotocol("v12.stomp"),
+    Subprotocol("v11.stomp"),
+    Subprotocol("v10.stomp"),
+)
+
+
+def describe_socket_failure(exc: BaseException, *, secret: str = "") -> str:
+    """Exception type, message, and close code/reason. Secrets are redacted."""
+
+    text = f"{type(exc).__name__}: {exc}"
+    received = getattr(exc, "rcvd", None)
+    if received is not None:
+        code = getattr(received, "code", None)
+        reason = getattr(received, "reason", None)
+        if code is not None:
+            text += f" close_code={code}"
+        if isinstance(reason, str) and reason:
+            text += f" close_reason={reason}"
+    text = " ".join(text.split())
+    if secret and secret in text:
+        text = text.replace(secret, "[redacted]")
+    if len(text) > 500:
+        return text[:500]
+    return text
 
 
 class ChatStompSubscription:
@@ -53,17 +84,18 @@ class ChatStompSubscription:
             except ChatConnectionError:
                 raise
             except Exception as exc:
-                raise ChatConnectionError("ChatSurfer websocket closed") from exc
+                detail = describe_socket_failure(exc)
+                raise ChatConnectionError(f"ChatSurfer websocket closed ({detail})") from exc
             if raw is None:
                 try:
                     await self._socket.send(HEARTBEAT)
                 except Exception as exc:
-                    raise ChatConnectionError("ChatSurfer heartbeat failed") from exc
+                    detail = describe_socket_failure(exc)
+                    raise ChatConnectionError(
+                        f"ChatSurfer heartbeat failed ({detail})"
+                    ) from exc
                 return None
-            if isinstance(raw, str):
-                self._buffer.extend(raw.encode("utf-8"))
-            else:
-                self._buffer.extend(raw)
+            _extend(self._buffer, raw)
             self._frames.extend(decode_frames(self._buffer))
 
     def _next_event(self) -> tuple[str, object] | None:
@@ -110,22 +142,36 @@ class ChatStompStream:
             socket = await websockets.connect(
                 url,
                 additional_headers={"Api-Key": self._api_key},
+                subprotocols=STOMP_SUBPROTOCOLS,
                 ssl=ssl_context,
                 open_timeout=CONNECT_TIMEOUT_SECONDS,
             )
         except Exception as exc:
-            logger.warning("ChatSurfer websocket connect failed url=%s", _public_url(url))
-            raise ChatConnectionError("ChatSurfer websocket connect failed") from exc
+            detail = describe_socket_failure(exc, secret=self._api_key)
+            logger.warning(
+                "ChatSurfer websocket connect failed url=%s reason=%s",
+                _public_url(url),
+                detail,
+            )
+            raise ChatConnectionError(f"ChatSurfer websocket connect failed ({detail})") from exc
+        logger.info(
+            "ChatSurfer websocket open url=%s subprotocol=%s",
+            _public_url(url),
+            socket.subprotocol or "",
+        )
         try:
-            await socket.send(connect_frame(host))
-            await _expect_connected(socket)
+            await _send_frame(socket, connect_frame(host, heartbeat_ms=10_000))
+            await _expect_connected(socket, secret=self._api_key)
             await _subscribe(socket, self._client.domain_id, self._rooms)
-        except ChatConnectionError:
-            await socket.close()
+        except ChatConnectionError as exc:
+            await _close_quietly(socket)
+            logger.warning("ChatSurfer websocket setup failed reason=%s", exc)
             raise
         except Exception as exc:
-            await socket.close()
-            raise ChatConnectionError("ChatSurfer STOMP subscribe failed") from exc
+            await _close_quietly(socket)
+            detail = describe_socket_failure(exc, secret=self._api_key)
+            logger.warning("ChatSurfer STOMP subscribe failed reason=%s", detail)
+            raise ChatConnectionError(f"ChatSurfer STOMP subscribe failed ({detail})") from exc
         spec = self._client.read_spec
 
         def decode(payload: object, room: str) -> ChatRoomMessage:
@@ -173,29 +219,74 @@ async def _subscribe(
     rooms: tuple[str, ...],
 ) -> None:
     for index, topic in enumerate(topics_for(domain_id, rooms)):
-        await socket.send(subscribe_frame(topic, f"sub-{index}"))
+        await _send_frame(socket, subscribe_frame(topic, f"sub-{index}"))
 
 
-async def _expect_connected(socket: websockets.ClientConnection) -> None:
+async def _send_frame(socket: websockets.ClientConnection, frame: bytes) -> None:
+    """STOMP over WebSocket uses a text message. Bytes would be a binary frame."""
+
+    await socket.send(frame.decode("utf-8"))
+
+
+async def _expect_connected(
+    socket: websockets.ClientConnection,
+    *,
+    secret: str,
+) -> None:
     buffer = bytearray()
-    try:
-        raw = await asyncio.wait_for(socket.recv(), timeout=HEARTBEAT_SECONDS)
-    except Exception as exc:
-        raise ChatConnectionError("ChatSurfer STOMP CONNECT was not answered") from exc
-    if isinstance(raw, str):
-        buffer.extend(raw.encode("utf-8"))
-    else:
-        buffer.extend(raw)
-    frames = decode_frames(buffer)
-    if not frames or frames[0].command != "CONNECTED":
-        raise ChatConnectionError("ChatSurfer STOMP CONNECT was rejected")
+    deadline = asyncio.get_running_loop().time() + CONNECT_TIMEOUT_SECONDS
+    while True:
+        remaining = deadline - asyncio.get_running_loop().time()
+        if remaining <= 0:
+            raise ChatConnectionError("ChatSurfer STOMP CONNECT was not answered")
+        try:
+            raw = await asyncio.wait_for(socket.recv(), timeout=remaining)
+        except TimeoutError as exc:
+            detail = describe_socket_failure(exc, secret=secret)
+            raise ChatConnectionError(
+                f"ChatSurfer STOMP CONNECT was not answered ({detail})"
+            ) from exc
+        except Exception as exc:
+            detail = describe_socket_failure(exc, secret=secret)
+            raise ChatConnectionError(
+                f"ChatSurfer STOMP CONNECT was not answered ({detail})"
+            ) from exc
+        _extend(buffer, raw)
+        for frame in decode_frames(buffer):
+            if frame.command == "":
+                continue
+            if frame.command == "CONNECTED":
+                logger.info("ChatSurfer STOMP connected")
+                return
+            body = " ".join(frame.body.split())[:200]
+            message = (
+                "ChatSurfer STOMP CONNECT was rejected "
+                f"command={frame.command} body={body}"
+            )
+            if secret and secret in message:
+                message = message.replace(secret, "[redacted]")
+            raise ChatConnectionError(message)
 
 
 async def _recv(socket: websockets.ClientConnection) -> bytes | str | None:
     try:
-        return await asyncio.wait_for(socket.recv(), timeout=HEARTBEAT_SECONDS)
+        return await asyncio.wait_for(socket.recv(), timeout=HEARTBEAT_INTERVAL_SECONDS)
     except TimeoutError:
         return None
+
+
+async def _close_quietly(socket: websockets.ClientConnection) -> None:
+    try:
+        await socket.close()
+    except Exception:
+        logger.debug("ChatSurfer websocket close failed", exc_info=True)
+
+
+def _extend(buffer: bytearray, raw: bytes | str) -> None:
+    if isinstance(raw, str):
+        buffer.extend(raw.encode("utf-8"))
+    else:
+        buffer.extend(raw)
 
 
 def _public_url(url: str) -> str:

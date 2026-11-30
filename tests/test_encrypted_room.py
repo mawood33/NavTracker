@@ -126,11 +126,20 @@ def test_analytics_file_and_env_and_a_missing_room(
         "APP_ENV",
         "MODE",
         "FERNET_KEY",
+        "CHAT_SURFER_NICKNAME",
+        "ANALYTICS_CHAT_SURFER_NICKNAME",
     ):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("CHAT_SURFER_API_KEY", "chat-key")
     monkeypatch.setenv("ENCRYPTION_CERT", "/data/certs/client/tls.crt")
     loaded = load_analytics_settings()
+    assert loaded.chatsurfer_nickname == "navtracker-analytics-dev"
+    monkeypatch.setenv("CHAT_SURFER_NICKNAME", "navtracker")
+    assert load_analytics_settings().chatsurfer_nickname == "navtracker-analytics-dev"
+    monkeypatch.setenv("ANALYTICS_CHAT_SURFER_NICKNAME", "desk-analytics")
+    assert load_analytics_settings().chatsurfer_nickname == "desk-analytics"
+    monkeypatch.delenv("CHAT_SURFER_NICKNAME", raising=False)
+    monkeypatch.delenv("ANALYTICS_CHAT_SURFER_NICKNAME", raising=False)
     assert loaded.chatsurfer_encryption_required is True
     assert loaded.chatsurfer_room_name == PLAIN
     assert loaded.chatsurfer_room_name_encrypted == ENCRYPTED
@@ -241,7 +250,7 @@ def test_publish_and_read_use_the_encrypted_room() -> None:
     assert report_read.endswith("/api/chat/messages/domain/room-sitrep-ingest")
     search = http.calls[4][2]
     assert isinstance(search, dict)
-    assert search["roomFilter"] == {"domain": {"properties": ["room-adhoc-ingest"]}}
+    assert search["roomFilter"] == {"domain": ["room-adhoc-ingest"]}
 
     plain_http = _Http()
     plain_http.post_result = _Response(204, None)

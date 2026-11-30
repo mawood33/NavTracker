@@ -16,6 +16,25 @@ from navtracker_common.crypto import fernet_key_for_mode
 from navtracker_common.settings import env_setting, int_setting, pick_setting
 
 
+def _analytics_nickname(chatsurfer: dict[str, object]) -> str:
+    """Nickname this process skips when it reads ChatSurfer.
+
+    ``ANALYTICS_CHAT_SURFER_NICKNAME`` wins. Otherwise the analytics YAML
+    nickname is used (development ``navtracker-analytics-dev``).
+    ``CHAT_SURFER_NICKNAME`` is the worker nickname and is not read here.
+    A shared ``.env`` would otherwise make the two processes equal, and
+    analytics would drop the worker's messages.
+    """
+
+    specific = os.environ.get("ANALYTICS_CHAT_SURFER_NICKNAME", "").strip()
+    if specific:
+        return specific
+    yaml_name = chatsurfer.get("nickname")
+    if isinstance(yaml_name, str) and yaml_name.strip():
+        return yaml_name.strip()
+    return "navtracker-analytics"
+
+
 def _rooms(chatsurfer: dict[str, object]) -> tuple[str, ...]:
     raw = pick_setting(
         "CHAT_SURFER_READ_ROOMS",
@@ -228,10 +247,7 @@ def source_settings(
                 "",
             )
         ).strip(),
-        "chatsurfer_nickname": env_setting(
-                    "CHAT_SURFER_NICKNAME",
-                    str(chatsurfer.get("nickname", "navtracker-analytics")),
-                ),
+        "chatsurfer_nickname": _analytics_nickname(chatsurfer),
         "chatsurfer_classification": env_setting(
                     "CHAT_SURFER_CLASSIFICATION",
                     str(chatsurfer.get("classification", "U")),

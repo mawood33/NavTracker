@@ -1,6 +1,6 @@
 # NavTracker
 
-NavTracker reads tracker positions from Navixy and publishes them to ChatSurfer. It is a single Python process. `NAVIXY_MODE` selects how positions are read.
+NavTracker reads tracker positions from Navixy and publishes them to ChatSurfer. The worker is `python -m app.main`. Analytics is a second process, `python -m analytics.main`, and does not read Navixy. Subscribers such as TransloadOracle pull the analytics HTTP API. NavTracker does not call them. The module map is [Architecture.md](Architecture.md). `NAVIXY_MODE` selects how the worker reads positions.
 
 ## Ingestion mode
 
@@ -13,7 +13,7 @@ Set `NAVIXY_MODE` to `websocket` or `poll`.
 
 Matching is case-insensitive. Any other value stops the process at startup with `Invalid NAVIXY_MODE=... Expected one of: websocket, poll.`
 
-The environment variable overrides `navixy.mode` in the YAML file for `APP_ENV`. Development, staging, and production all set `mode: websocket`, so failover to polling is on unless `NAVIXY_MODE=poll`.
+The environment variable overrides `navixy.mode` in the YAML file for `APP_ENV`. Development, staging, and production all set `mode: websocket`, so failover to polling is on unless `NAVIXY_MODE=poll`. The running process does not reload that variable. Set `NAVIXY_MODE=poll` in `.env` and restart to force polling. Unset it and restart to follow the YAML mode again.
 
 `TRACKER_IDS` is the tracker scope for both modes (comma-separated). A non-empty list is the scope. An empty list discovers ids from Navixy's `tracker/list` and uses those ids for websocket and poll. Discovery retries with exponential backoff, starting at 1 second and capped at 30 seconds. A failed or empty list never subscribes to every tracker. `NAVIXY_TRACKER_DISCOVERY_INTERVAL_SECONDS` (YAML `navixy.tracker_discovery_interval_seconds`) is how often that list is read again so new trackers are picked up. The default is 300 seconds. `0` discovers once at startup and does not refresh. The environment variable overrides the YAML value. The repeating `POST /tracker/list` line is this rediscovery. When the ids are unchanged the open websocket is left alone.
 
@@ -57,13 +57,41 @@ See `.env.example` for every setting `load_settings` reads. A value in `.env` ov
 
 ## Run
 
-```bash
-cp .env.example .env
-# fill in NAVIXY_API_KEY and CHAT_SURFER_API_KEY
+```text
+copy .env.example .env
+```
+
+On Linux the copy is `cp .env.example .env`. Fill in `NAVIXY_API_KEY` and `CHAT_SURFER_API_KEY`, then:
+
+```text
 docker compose up --build
 ```
 
-`APP_ENV` selects `config/development.yaml`, `config/staging.yaml`, or `config/production.yaml`. `docker-compose.yml` passes `APP_ENV` into the container and uses `development` when the variable is unset. `APP_ENV=staging docker compose up --build` therefore loads the staging file.
+`APP_ENV` selects `config/development.yaml`, `config/staging.yaml`, or `config/production.yaml` for the worker and `config/analytics/<APP_ENV>.yaml` for analytics. `docker-compose.yml` passes `APP_ENV` into the container and uses `development` when the variable is unset. Set it in the environment before Compose, not as a one-line shell prefix:
+
+```powershell
+$env:APP_ENV="staging"
+docker compose up --build
+```
+
+```bash
+export APP_ENV=staging
+docker compose up --build
+```
+
+That loads the staging files. Production is the same with `production`, and `-d` leaves Compose in the background:
+
+```powershell
+$env:APP_ENV="production"
+docker compose up --build -d
+```
+
+```bash
+export APP_ENV=production
+docker compose up --build -d
+```
+
+After `copy .env.example .env`, edit `.env` and, when a non-secret default should change, `config/<APP_ENV>.yaml` and `config/analytics/<APP_ENV>.yaml` in an editor. `NAVIXY_MODE` is `websocket` unless you set `poll`. Commands for health, tracks, and logs are in [docs/dev-analytics-testing.md](docs/dev-analytics-testing.md) under Debug / test command line. Analytics-only Compose, the port 8081 test viewer, and the port 3000 TransloadOracle map are in the Analytics backend section below.
 
 ## Logs
 
@@ -105,7 +133,9 @@ The check uses `config/development.yaml`, `config/staging.yaml`, and `config/pro
 docker compose up --build analytics
 ```
 
-`APP_ENV` selects `config/analytics/<APP_ENV>.yaml`. The HTTP API listens on port 8080. `GET /health` is answered as soon as that socket is bound. A stalled or unreachable ChatSurfer or Clairvoyant source does not delay it. The log line `Analytics HTTP listening` is followed by whether each source is disabled, connecting, or failed, which is what `docker compose logs analytics` shows during startup. Reference files (Player Data CSV/XLSX/KML and MSR KML/KMZ) are read from `ANALYTICS_REFERENCE_DIR` (`/data/reference` in Compose, mounted from `./reference`).
+`APP_ENV` selects `config/analytics/<APP_ENV>.yaml`. The HTTP API listens on port 8080. That port is the API only. The checked-in test page is port 8081 (`analytics/frontend`). TransloadOracle's map, when you run that program, is its own port 3000. `GET /health` is answered as soon as the API socket is bound. A stalled or unreachable ChatSurfer or Clairvoyant source does not delay it. `ingest.chat.mode` is `disabled` when `CHAT_SURFER_READ_ENABLED` is not true, `websocket` while the ChatSurfer socket is the source, and `poll` after failover or when `CHAT_SURFER_INGEST_MODE=poll`. Each room is `pending` until a read finishes, then `ok`, `empty_or_missing`, or `error:<status>`. The log line `Analytics HTTP listening` is followed by whether each source is disabled, connecting, or failed, which is what `docker compose logs analytics` shows during startup. Reference files (Player Data CSV/XLSX/KML and MSR KML/KMZ) are read from `ANALYTICS_REFERENCE_DIR` (`/data/reference` in Compose, mounted from `./reference`).
+
+ChatSurfer reads stay off until `CHAT_SURFER_READ_ENABLED=true`. Analytics skips messages sent by its own nickname. That nickname is `ANALYTICS_CHAT_SURFER_NICKNAME` when set, otherwise `chatsurfer.nickname` in the analytics YAML (`navtracker-analytics-dev` in development). `CHAT_SURFER_NICKNAME` is only the worker. A shared `.env` must not make them the same value, or analytics drops the worker's fixes. A browser map that already loaded the API needs a hard refresh (Ctrl+Shift+R) after fixes arrive.
 
 GPS truth fixes can arrive from the ChatSurfer truth room (`room_name` or `room_name_encrypted`, chosen by `CHAT_SURFER_ENCRYPTION_REQUIRED`) and, when enabled, from a Clairvoyant websocket with API failover. Uploaded reference files are not written to that room. Staging and production enable Clairvoyant with placeholder URLs. Development leaves it off. The Clairvoyant message shapes are assumed and documented in `analytics/infrastructure/clairvoyant.py`.
 
@@ -169,27 +199,10 @@ Activities move `pre_launch_hide` → `launch` → `hide_after_launch` → `tran
 
 OGC SensorThings, WMS/WMTS, and vector tiles are not implemented.
 
-`docker compose --profile frontend up analytics-frontend` serves `analytics/frontend/index.html` on port 8081. That page reads `/ws` and `/routing`. It lists sites and tracks from the snapshot. NavTracker does not POST documents to another program.
+`docker compose --profile frontend up analytics-frontend` serves `analytics/frontend/index.html` on port 8081. Open `http://localhost:8081/?token=dev` when the read token is `dev`. That page reads `/ws` and `/routing` on port 8080. It lists sites and tracks from the snapshot. NavTracker does not POST documents to another program. The map in TransloadOracle is that program's screen on port 3000, not this page.
 
 ## Consumers
 
 A separate program such as TransloadOracle can pull sites, cells, MSRs, events, tracks, activities, correlations, GeoJSON, OGC features, and the WebSocket snapshot from this API. NavTracker does not call that program and has no setting for it. Hide, launch, and transload rules stay in this process.
 
 Development replay without ChatSurfer or Navixy is described in `docs/dev-analytics-testing.md`. `python -m analytics.main` and `python -m app.main` load a `.env` file when one is present. A variable already set in the environment is left as it is.
-
-## Rollback and emergency operation
-
-Redeploy the image built from the annotated tag `pre-ddd-refactor` (`91265630ea2f0e21e6975936e15abb5de2da3775`). That tag is the last `master` commit before the ingestion refactor.
-
-To undo the merged stack in git, revert these merge commits newest first. `-m 1` keeps `master` as the mainline:
-
-```bash
-git revert -m 1 7d37b10a602e22df857de77888999effe66e7358
-git revert -m 1 ee9338f066926891d3b14301105d4c1786dcf166
-git revert -m 1 1b30015013aaf7d82eaf55f56c9d0561f5c12640
-git revert -m 1 55f3aa72eb64b255d740bb34b8d9409fcffb0cb6
-git revert -m 1 2bb4b123f7a26e2492ae01618a22128e965cd367
-git revert -m 1 706e447a6d8ca231507c0bfc3dd78997aba01a92
-```
-
-To force polling, set `NAVIXY_MODE=poll` in the process environment (in `.env` when using Docker Compose) and restart. The variable overrides `navixy.mode` in the YAML, the websocket is not opened, and failover stays off. The running process does not reload it. Unset the variable and restart to follow the YAML mode again.

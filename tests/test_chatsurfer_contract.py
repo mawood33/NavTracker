@@ -186,7 +186,12 @@ def test_incremental_page_and_search_cursor() -> None:
         assert first["nextCursorMark"] == "cursor-1"
         body = http.calls[1][2]
         assert isinstance(body, dict)
-        assert body["roomFilter"] == {"chatsurferxmppunclass": {"properties": ["room"]}}
+        assert body["roomFilter"] == {"chatsurferxmppunclass": ["room"]}
+        assert body["timeFilter"] == {
+            "startDateTime": "2026-01-01T00:00:00Z",
+            "endDateTime": "2026-01-01T00:00:00Z",
+        }
+        assert "properties" not in body["roomFilter"]["chatsurferxmppunclass"]
         assert body["limit"] == 100
         assert "cursor" not in body
         window = first["searchTimeFilter"]
@@ -244,6 +249,8 @@ def test_http_error_logs_code_without_the_body(caplog: pytest.LogCaptureFixture)
     assert "super-secret-chat-key" not in str(caught.value)
     assert "super-secret-chat-key" not in caplog.text
     assert "The chat domain does not exist" in caplog.text
+    assert "field_errors=" in caplog.text
+    assert "rejectedValue" not in caplog.text
 
 
 def test_tags_markdown_and_scrub(caplog: pytest.LogCaptureFixture) -> None:
@@ -314,11 +321,16 @@ def test_stomp_fake_server_delivers_a_message() -> None:
         received: list[str] = []
 
         async def handler(socket: websockets.ServerConnection) -> None:
-            await socket.recv()
-            await socket.send(b"CONNECTED\nversion:1.2\nheart-beat:15000,15000\n\n\x00")
-            while len(received) < 3:
+            offered = socket.request.headers.get("Sec-WebSocket-Protocol", "")
+            received.append(f"subprotocol:{offered}")
+            raw = await socket.recv()
+            assert isinstance(raw, str)
+            received.append(raw)
+            await socket.send("CONNECTED\nversion:1.2\nheart-beat:10000,10000\n\n\x00")
+            while len(received) < 5:
                 raw = await socket.recv()
                 text = raw.decode() if isinstance(raw, bytes) else raw
+                assert isinstance(raw, str)
                 received.append(text)
             body = json.dumps(
                 {
@@ -353,12 +365,83 @@ def test_stomp_fake_server_delivers_a_message() -> None:
         assert isinstance(payload, ChatRoomMessage)
         assert payload.body == "hello from stomp"
         assert payload.nickname == "ann"
-        assert "super-secret-chat-key" not in "".join(received)
+        joined = "".join(received)
+        assert "super-secret-chat-key" not in joined
+        assert "v12.stomp" in joined
+        assert "heart-beat:10000,10000" in joined
+        assert joined.count("CONNECT\n") >= 1
 
     asyncio.run(scenario())
 
 
-def test_websocket_failover_uses_rest_and_keeps_going() -> None:
+def test_stomp_close_logs_code_and_reason(caplog: pytest.LogCaptureFixture) -> None:
+    async def scenario() -> None:
+        async def handler(socket: websockets.ServerConnection) -> None:
+            await socket.recv()
+            await socket.close(code=4001, reason="auth required")
+
+        server = await websockets.serve(handler, "127.0.0.1", 0)
+        sockets = server.sockets
+        assert sockets
+        port = sockets[0].getsockname()[1]
+        client = _client(_Http())
+        client.base_url = f"http://127.0.0.1:{port}"
+        stream = ChatStompStream(client, ("#room",), api_key="super-secret-chat-key")
+        try:
+            with pytest.raises(ChatConnectionError) as caught:
+                await stream.connect()
+        finally:
+            server.close()
+            await server.wait_closed()
+        text = str(caught.value)
+        assert "4001" in text
+        assert "auth required" in text
+        assert "super-secret-chat-key" not in text
+
+    with caplog.at_level("WARNING"):
+        asyncio.run(scenario())
+    assert "close_code=4001" in caplog.text
+    assert "close_reason=auth required" in caplog.text
+    assert "super-secret-chat-key" not in caplog.text
+
+
+def test_search_400_logs_field_errors_without_rejected_values(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    http = _Http()
+    http.post_result = _Response(
+        400,
+        {
+            "classification": "U",
+            "code": 400,
+            "message": "The request contained 1 or more field validation errors.",
+            "fieldErrors": [
+                {
+                    "fieldName": "roomFilter.chatsurferxmppunclass",
+                    "message": "must be an array",
+                    "messageCode": "TypeMismatch",
+                    "rejectedValue": "super-secret-chat-key",
+                }
+            ],
+        },
+    )
+
+    async def scenario() -> None:
+        client = _client(http)
+        with pytest.raises(ChatReadError) as caught:
+            await client.search_messages(room_name="room", start=T0, end=T0)
+        assert "roomFilter.chatsurferxmppunclass" in caught.value.field_errors
+        assert "must be an array" in caught.value.field_errors
+        assert "super-secret-chat-key" not in caught.value.field_errors
+
+    with caplog.at_level("ERROR"):
+        asyncio.run(scenario())
+    assert "field_errors=" in caplog.text
+    assert "must be an array" in caplog.text
+    assert "super-secret-chat-key" not in caplog.text
+
+
+def test_websocket_failover_uses_rest_and_keeps_going(caplog: pytest.LogCaptureFixture) -> None:
     class _Stream:
         def __init__(self) -> None:
             self.calls = 0
@@ -392,8 +475,10 @@ def test_websocket_failover_uses_rest_and_keeps_going() -> None:
                 poll_interval=0,
             )
 
-    asyncio.run(scenario())
+    with caplog.at_level("WARNING"):
+        asyncio.run(scenario())
     assert polls["n"] >= 1
+    assert "ChatSurfer websocket failure attempt=1 reason=down" in caplog.text
 
 
 def test_empty_room_does_not_stop_analysis() -> None:

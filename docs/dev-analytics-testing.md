@@ -87,9 +87,19 @@ required variable; reads stay off, so the key is not sent.
 `CHAT_SURFER_ENCRYPTION_REQUIRED=false` and `CHAT_SURFER_READ_ENABLED=false`
 let the process start without a client certificate and without calling
 ChatSurfer. A configured `read_rooms` list does not by itself open a
-client. Turning reads or event publish on again requires the certificate
-paths in the analytics YAML to exist.
+client. Live ingest needs `CHAT_SURFER_READ_ENABLED=true`. Turning reads
+or event publish on again requires the certificate paths in the analytics
+YAML to exist. Analytics must use a nickname other than the worker's.
+`CHAT_SURFER_NICKNAME` is the worker only. Analytics uses
+`ANALYTICS_CHAT_SURFER_NICKNAME` when that is set, otherwise the nickname
+in `config/analytics/<APP_ENV>.yaml` (`navtracker-analytics-dev` in
+development). A shared `.env` that sets only `CHAT_SURFER_NICKNAME` used
+to make them equal, and analytics then skipped the worker's messages.
 Empty API tokens fail closed: replay and the dashboard need `dev`.
+
+Port 8080 is this API. The test viewer in the next section is port 8081.
+TransloadOracle's map is that program's port 3000. Health fields and the
+PowerShell commands are under Debug / test command line.
 
 Start analytics:
 
@@ -280,6 +290,132 @@ settings.
 To exercise a transload on this side without that program, replay
 `fixtures/dev/tacrep_track.txt` against `fixtures/dev/reference/` as in
 section 2. Two movers halt on MSR BURGUNDY next to site 10105.
+
+## Debug / test command line
+
+PowerShell first. The bash line is the same command when it differs only
+by how the environment is set. Run these from the repository root.
+`python -m analytics.main` needs the repo root and
+`packages/navtracker_common` on `PYTHONPATH`. `python scripts/run_analytics.py`
+adds both.
+
+### Health
+
+```powershell
+curl.exe http://localhost:8080/health
+```
+
+```bash
+curl -sS http://localhost:8080/health
+```
+
+`fixes` is how many GPS fixes are in memory. `ingest.chat.mode` is
+`disabled` when `CHAT_SURFER_READ_ENABLED` is not true, `websocket` while
+the ChatSurfer socket is the source, and `poll` after failover or when
+`CHAT_SURFER_INGEST_MODE=poll`. `ingest.chat.rooms` maps each room to
+`pending` (no completed read yet), `ok`, `empty_or_missing` (HTTP 404),
+`disabled`, or `error:<status>`.
+
+### Tracks
+
+Use the `ANALYTICS_READ_TOKEN` value. `dev` matches the sample `.env`.
+
+```powershell
+curl.exe -H "Authorization: Bearer dev" http://localhost:8080/api/tracks
+```
+
+```bash
+curl -sS -H "Authorization: Bearer dev" http://localhost:8080/api/tracks
+```
+
+### Env, without printing secrets
+
+```powershell
+Select-String -Path .env -Pattern "^(CHAT_SURFER_READ_ENABLED|CHAT_SURFER_NICKNAME|CHAT_SURFER_ENCRYPTION_REQUIRED|CHAT_SURFER_ROOM_NAME|CHAT_SURFER_BACKFILL_MINUTES|ANALYTICS_READ_TOKEN|ANALYTICS_CHAT_SURFER_NICKNAME)="
+```
+
+```bash
+grep -E '^(CHAT_SURFER_READ_ENABLED|CHAT_SURFER_NICKNAME|CHAT_SURFER_ENCRYPTION_REQUIRED|CHAT_SURFER_ROOM_NAME|CHAT_SURFER_BACKFILL_MINUTES|ANALYTICS_READ_TOKEN|ANALYTICS_CHAT_SURFER_NICKNAME)=' .env
+```
+
+### One window for analytics, another for the worker
+
+Variables set this way apply only to that window. They override `.env`
+because a variable already in the environment is kept.
+
+```powershell
+$env:CHAT_SURFER_READ_ENABLED="true"
+$env:ANALYTICS_CHAT_SURFER_NICKNAME="navtracker-analytics-dev"
+python -m analytics.main
+```
+
+Worker, in the other window. Do not set `ANALYTICS_CHAT_SURFER_NICKNAME`
+there. `CHAT_SURFER_NICKNAME` in `.env` is the worker nickname.
+
+```powershell
+.venv\Scripts\python.exe -m app.main
+```
+
+```bash
+export CHAT_SURFER_READ_ENABLED=true
+export ANALYTICS_CHAT_SURFER_NICKNAME=navtracker-analytics-dev
+python -m analytics.main
+```
+
+```bash
+.venv/bin/python -m app.main
+```
+
+### Docker
+
+```powershell
+docker compose up -d --build analytics
+docker compose logs analytics --tail 200
+docker compose logs navtracker --tail 80
+docker compose --profile frontend up -d analytics-frontend
+```
+
+Those four commands are the same in bash.
+
+### Which process owns a port
+
+`:8080` is the analytics API. `:3000` is the TransloadOracle map when that
+program is running. `:8081` is the test viewer.
+
+```powershell
+netstat -ano | findstr :8080
+netstat -ano | findstr :3000
+Get-CimInstance Win32_Process -Filter "ProcessId=<pid>" | Select-Object CommandLine
+```
+
+Replace `<pid>` with the number from `netstat`. Do not use `wmic`.
+
+```bash
+ss -ltnp | grep -E ':8080|:3000'
+```
+
+### Test viewer
+
+`http://localhost:8081/?token=dev`
+
+That page talks to port 8080. It is not the TransloadOracle map.
+
+### Log lines
+
+| Line | Meaning |
+| --- | --- |
+| `ChatSurfer ingest starting mode=websocket` or `mode=poll` | Reads are on and that transport is starting. |
+| `ChatSurfer ingest disabled` | `CHAT_SURFER_READ_ENABLED` is not true. Nothing is read from ChatSurfer. |
+| `ChatSurfer websocket open` then `ChatSurfer STOMP connected` | The socket finished the handshake and the STOMP `CONNECTED` frame. |
+| `ChatSurfer websocket failure attempt=N reason=...` | The socket failed. `reason` is the exception type, message, and close code and reason when the peer sent them. |
+| `Ingestion mode switch: websocket -> poll` | Five failures (or `CHAT_SURFER_FAILOVER_MAX_ATTEMPTS`) and REST polling has taken over. A later `poll -> websocket` means a probe stayed up. |
+| `ChatSurfer backfill failed` with `field_errors=` | `POST /api/chatsearch/messages/search` was refused. `field_errors` names the field and the validation message. `rejectedValue` is not logged. |
+| `navtracker.positions` `decision=publish` | The worker accepted a fix and is publishing it. `duplicate` and `drop` are the other decisions. |
+
+### Map refresh
+
+The TransloadOracle map is port 3000. After analytics gains fixes, hard
+refresh that page (Ctrl+Shift+R). The API on port 8080 does not push to it.
 
 ## Tests
 
