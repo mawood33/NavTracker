@@ -209,4 +209,8 @@ drops those fixes immediately. The log line is the id only.
 ## Consumers
 
 A program such as TransloadOracle reads these documents from the HTTP API
-and the `/ws` stream. NavTracker does not push them.
+and the `/ws` stream. NavTracker does not push them. This API listens on
+port 8080. The checked-in test page is `analytics/frontend` on port 8081.
+TransloadOracle's map, when that program is running, is its own process
+on port 3000 and is not started here. A browser that already has the map
+open needs a hard refresh (Ctrl+Shift+R) after analytics gains fixes.

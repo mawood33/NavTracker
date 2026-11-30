@@ -1,6 +1,6 @@
 # NavTracker
 
-NavTracker reads tracker positions from Navixy and publishes them to ChatSurfer. It is a single Python process. `NAVIXY_MODE` selects how positions are read.
+NavTracker reads tracker positions from Navixy and publishes them to ChatSurfer. The worker is `python -m app.main`. Analytics is a second process, `python -m analytics.main`, and does not read Navixy. Subscribers such as TransloadOracle pull the analytics HTTP API. NavTracker does not call them. The module map is [Architecture.md](Architecture.md). `NAVIXY_MODE` selects how the worker reads positions.
 
 ## Ingestion mode
 
@@ -57,13 +57,29 @@ See `.env.example` for every setting `load_settings` reads. A value in `.env` ov
 
 ## Run
 
-```bash
-cp .env.example .env
-# fill in NAVIXY_API_KEY and CHAT_SURFER_API_KEY
+```text
+copy .env.example .env
+```
+
+On Linux the copy is `cp .env.example .env`. Fill in `NAVIXY_API_KEY` and `CHAT_SURFER_API_KEY`, then:
+
+```text
 docker compose up --build
 ```
 
-`APP_ENV` selects `config/development.yaml`, `config/staging.yaml`, or `config/production.yaml`. `docker-compose.yml` passes `APP_ENV` into the container and uses `development` when the variable is unset. `APP_ENV=staging docker compose up --build` therefore loads the staging file.
+`APP_ENV` selects `config/development.yaml`, `config/staging.yaml`, or `config/production.yaml` for the worker and `config/analytics/<APP_ENV>.yaml` for analytics. `docker-compose.yml` passes `APP_ENV` into the container and uses `development` when the variable is unset. Set it in the environment before Compose, not as a one-line shell prefix:
+
+```powershell
+$env:APP_ENV="staging"
+docker compose up --build
+```
+
+```bash
+export APP_ENV=staging
+docker compose up --build
+```
+
+That loads the staging files. Commands for health, tracks, and logs are in [docs/dev-analytics-testing.md](docs/dev-analytics-testing.md) under Debug / test command line.
 
 ## Logs
 
@@ -105,7 +121,9 @@ The check uses `config/development.yaml`, `config/staging.yaml`, and `config/pro
 docker compose up --build analytics
 ```
 
-`APP_ENV` selects `config/analytics/<APP_ENV>.yaml`. The HTTP API listens on port 8080. `GET /health` is answered as soon as that socket is bound. A stalled or unreachable ChatSurfer or Clairvoyant source does not delay it. The log line `Analytics HTTP listening` is followed by whether each source is disabled, connecting, or failed, which is what `docker compose logs analytics` shows during startup. Reference files (Player Data CSV/XLSX/KML and MSR KML/KMZ) are read from `ANALYTICS_REFERENCE_DIR` (`/data/reference` in Compose, mounted from `./reference`).
+`APP_ENV` selects `config/analytics/<APP_ENV>.yaml`. The HTTP API listens on port 8080. That port is the API only. The checked-in test page is port 8081 (`analytics/frontend`). TransloadOracle's map, when you run that program, is its own port 3000. `GET /health` is answered as soon as the API socket is bound. A stalled or unreachable ChatSurfer or Clairvoyant source does not delay it. `ingest.chat.mode` is `disabled` when `CHAT_SURFER_READ_ENABLED` is not true, `websocket` while the ChatSurfer socket is the source, and `poll` after failover or when `CHAT_SURFER_INGEST_MODE=poll`. Each room is `pending` until a read finishes, then `ok`, `empty_or_missing`, or `error:<status>`. The log line `Analytics HTTP listening` is followed by whether each source is disabled, connecting, or failed, which is what `docker compose logs analytics` shows during startup. Reference files (Player Data CSV/XLSX/KML and MSR KML/KMZ) are read from `ANALYTICS_REFERENCE_DIR` (`/data/reference` in Compose, mounted from `./reference`).
+
+ChatSurfer reads stay off until `CHAT_SURFER_READ_ENABLED=true`. Analytics skips messages sent by its own nickname. That nickname is `ANALYTICS_CHAT_SURFER_NICKNAME` when set, otherwise `chatsurfer.nickname` in the analytics YAML (`navtracker-analytics-dev` in development). `CHAT_SURFER_NICKNAME` is only the worker. A shared `.env` must not make them the same value, or analytics drops the worker's fixes. A browser map that already loaded the API needs a hard refresh (Ctrl+Shift+R) after fixes arrive.
 
 GPS truth fixes can arrive from the ChatSurfer truth room (`room_name` or `room_name_encrypted`, chosen by `CHAT_SURFER_ENCRYPTION_REQUIRED`) and, when enabled, from a Clairvoyant websocket with API failover. Uploaded reference files are not written to that room. Staging and production enable Clairvoyant with placeholder URLs. Development leaves it off. The Clairvoyant message shapes are assumed and documented in `analytics/infrastructure/clairvoyant.py`.
 
@@ -169,7 +187,7 @@ Activities move `pre_launch_hide` → `launch` → `hide_after_launch` → `tran
 
 OGC SensorThings, WMS/WMTS, and vector tiles are not implemented.
 
-`docker compose --profile frontend up analytics-frontend` serves `analytics/frontend/index.html` on port 8081. That page reads `/ws` and `/routing`. It lists sites and tracks from the snapshot. NavTracker does not POST documents to another program.
+`docker compose --profile frontend up analytics-frontend` serves `analytics/frontend/index.html` on port 8081. Open `http://localhost:8081/?token=dev` when the read token is `dev`. That page reads `/ws` and `/routing` on port 8080. It lists sites and tracks from the snapshot. NavTracker does not POST documents to another program. The map in TransloadOracle is that program's screen on port 3000, not this page.
 
 ## Consumers
 

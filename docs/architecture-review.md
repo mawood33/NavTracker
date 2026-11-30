@@ -1,8 +1,17 @@
 # NavTracker architecture review
 
-Reviewed from the tree at `9126563` (branch `master`). This is a static review of the repository as it exists. The service was not run against Navixy or ChatSurfer. One config fact was checked locally: PyYAML loads `fernet_key: None` in the environment YAML files as the string `"None"`, not as a null.
+This file is a historical review of the tree at `9126563`. It is not the
+current layout. `app/application/services.py`, `TrackerPollingService`,
+and `TrackerWebSocketService` are not in this repository. Analytics is a
+second process, the test page is `analytics/frontend` on port 8081, and
+`docker-compose.yml` passes `APP_ENV` (`${APP_ENV:-development}`). The
+current modules and data flow are in [Architecture.md](../Architecture.md).
+Class names, file paths, and the "no UI / no discovery" notes below
+describe that earlier snapshot.
 
-The existing [Architecture.md](../Architecture.md) describes intent and stops at the context diagram. This document compares that intent with the code, then proposes a target shape. No application code was changed for this review.
+Reviewed from the tree at `9126563` (branch `master`). This is a static review of the repository as it existed then. The service was not run against Navixy or ChatSurfer. One config fact was checked locally: PyYAML loads `fernet_key: None` in the environment YAML files as the string `"None"`, not as a null.
+
+The Architecture.md of that commit described intent and stopped at the context diagram. This document compared that intent with the code, then proposed a target shape. No application code was changed for this review.
 
 ## 1. What the system does today
 
@@ -282,7 +291,7 @@ A practical first bar, given the size of the code: pytest, anyio or pytest-async
 ### What exists
 
 - **Image.** `Dockerfile` uses `python:3.12-slim`, installs `ca-certificates`, appends `certs/ca-bundle.crt` to the trust store, installs pinned requirements, copies `app/` and `config/`, and runs as `appuser`. `PYTHONDONTWRITEBYTECODE` and `PYTHONUNBUFFERED` are set. The entrypoint is `python -m app.main`.
-- **Compose.** One service, `restart: unless-stopped`, `env_file: .env`, read-only root filesystem, `no-new-privileges`, all capabilities dropped. A host directory is mounted at `/data/certs/client:ro`.
+- **Compose, as reviewed.** One service, `restart: unless-stopped`, `env_file: .env`, read-only root filesystem, `no-new-privileges`, all capabilities dropped. A host directory is mounted at `/data/certs/client:ro`. Current Compose also runs `analytics` (port 8080) and, under the `frontend` profile, `analytics-frontend` (port 8081).
 - **Config.** Three YAML files. Secrets (`NAVIXY_API_KEY`, `CHAT_SURFER_API_KEY`) have no YAML default and must come from the environment. Non-secrets have YAML defaults overridable by env. `APP_ENV` selects the file, default `development`.
 - **Ignore rules.** `.dockerignore` excludes `.env`, `.git`, bytecode, and key material. `.gitignore` ignores `keys/*`, `__pycache__/`, and `.env*`.
 
@@ -290,9 +299,9 @@ The container hardening is ahead of the application. Read-only root, dropped cap
 
 ### What is missing or misleading
 
-**The documented way to select an environment does not select it.** `docs/Installation.txt` says `APP_ENV=staging docker compose up --build`. Compose forwards that variable into the container only if the compose file interpolates it or lists it under `environment:`. `docker-compose.yml` does neither. The container receives `APP_ENV` only when `.env` sets it. Otherwise `load_settings` opens `config/development.yaml` for every deploy, including the command labeled production. Production's WebSocket mode and its `encryption_required: false` never take effect through the documented command.
+**Environment selection was broken in the reviewed tree.** `docs/Installation.txt` then used `APP_ENV=staging docker compose up --build`, and `docker-compose.yml` did not pass `APP_ENV` into the container. That is fixed. Compose sets `APP_ENV: ${APP_ENV:-development}` on the worker and on analytics. Installation.txt now sets the variable in PowerShell (`$env:APP_ENV="staging"`) or bash (`export APP_ENV=staging`) before `docker compose up --build`.
 
-**`.env.example` cannot be committed with the current ignore rule.** `.gitignore` contains `.env*`, which matches `.env.example`. `git check-ignore` confirms it. Installation tells a new developer to copy a file the repository is forbidden to contain. Narrow the rule to `.env` and `.env.*`, and commit an example that lists every variable `load_settings` reads, with secrets blank.
+**`.env.example` was ignored in the reviewed tree.** `.gitignore` contained `.env*`, which also matched `.env.example`. The rule is now `.env` and `.env.*` with `!.env.example`, and the example file is committed.
 
 **Startup validation is a pile of strings.** Invalid source mode, a non-numeric tracker id (this one does fail, via `int()`), a rate limit of zero (the limiter rejects it later), an unknown crypto mode (rejected inside `CryptoHandler`), and a missing client cert (rejected on first request) fail in different places. One schema, loaded once, with modes as an enum, removes the fallthrough to poll.
 

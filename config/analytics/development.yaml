@@ -69,6 +69,8 @@ chatsurfer:
   read_rooms:
     - freedom_flag
   tacrep_rooms: []
+  # Distinct from the worker. ANALYTICS_CHAT_SURFER_NICKNAME overrides this.
+  # CHAT_SURFER_NICKNAME does not.
   nickname: "navtracker-analytics-dev"
   classification: "UNCLASSIFIED//FOUO"
   user_high_classification: "UNCLASSIFIED//FOUO"
