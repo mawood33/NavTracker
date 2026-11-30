@@ -13,7 +13,7 @@ Set `NAVIXY_MODE` to `websocket` or `poll`.
 
 Matching is case-insensitive. Any other value stops the process at startup with `Invalid NAVIXY_MODE=... Expected one of: websocket, poll.`
 
-The environment variable overrides `navixy.mode` in the YAML file for `APP_ENV`. Development, staging, and production all set `mode: websocket`, so failover to polling is on unless `NAVIXY_MODE=poll`.
+The environment variable overrides `navixy.mode` in the YAML file for `APP_ENV`. Development, staging, and production all set `mode: websocket`, so failover to polling is on unless `NAVIXY_MODE=poll`. The running process does not reload that variable. Set `NAVIXY_MODE=poll` in `.env` and restart to force polling. Unset it and restart to follow the YAML mode again.
 
 `TRACKER_IDS` is the tracker scope for both modes (comma-separated). A non-empty list is the scope. An empty list discovers ids from Navixy's `tracker/list` and uses those ids for websocket and poll. Discovery retries with exponential backoff, starting at 1 second and capped at 30 seconds. A failed or empty list never subscribes to every tracker. `NAVIXY_TRACKER_DISCOVERY_INTERVAL_SECONDS` (YAML `navixy.tracker_discovery_interval_seconds`) is how often that list is read again so new trackers are picked up. The default is 300 seconds. `0` discovers once at startup and does not refresh. The environment variable overrides the YAML value. The repeating `POST /tracker/list` line is this rediscovery. When the ids are unchanged the open websocket is left alone.
 
@@ -79,7 +79,19 @@ export APP_ENV=staging
 docker compose up --build
 ```
 
-That loads the staging files. Commands for health, tracks, and logs are in [docs/dev-analytics-testing.md](docs/dev-analytics-testing.md) under Debug / test command line.
+That loads the staging files. Production is the same with `production`, and `-d` leaves Compose in the background:
+
+```powershell
+$env:APP_ENV="production"
+docker compose up --build -d
+```
+
+```bash
+export APP_ENV=production
+docker compose up --build -d
+```
+
+After `copy .env.example .env`, edit `.env` and, when a non-secret default should change, `config/<APP_ENV>.yaml` and `config/analytics/<APP_ENV>.yaml` in an editor. `NAVIXY_MODE` is `websocket` unless you set `poll`. Commands for health, tracks, and logs are in [docs/dev-analytics-testing.md](docs/dev-analytics-testing.md) under Debug / test command line. Analytics-only Compose, the port 8081 test viewer, and the port 3000 TransloadOracle map are in the Analytics backend section below.
 
 ## Logs
 
@@ -194,20 +206,3 @@ OGC SensorThings, WMS/WMTS, and vector tiles are not implemented.
 A separate program such as TransloadOracle can pull sites, cells, MSRs, events, tracks, activities, correlations, GeoJSON, OGC features, and the WebSocket snapshot from this API. NavTracker does not call that program and has no setting for it. Hide, launch, and transload rules stay in this process.
 
 Development replay without ChatSurfer or Navixy is described in `docs/dev-analytics-testing.md`. `python -m analytics.main` and `python -m app.main` load a `.env` file when one is present. A variable already set in the environment is left as it is.
-
-## Rollback and emergency operation
-
-Redeploy the image built from the annotated tag `pre-ddd-refactor` (`91265630ea2f0e21e6975936e15abb5de2da3775`). That tag is the last `master` commit before the ingestion refactor.
-
-To undo the merged stack in git, revert these merge commits newest first. `-m 1` keeps `master` as the mainline:
-
-```bash
-git revert -m 1 7d37b10a602e22df857de77888999effe66e7358
-git revert -m 1 ee9338f066926891d3b14301105d4c1786dcf166
-git revert -m 1 1b30015013aaf7d82eaf55f56c9d0561f5c12640
-git revert -m 1 55f3aa72eb64b255d740bb34b8d9409fcffb0cb6
-git revert -m 1 2bb4b123f7a26e2492ae01618a22128e965cd367
-git revert -m 1 706e447a6d8ca231507c0bfc3dd78997aba01a92
-```
-
-To force polling, set `NAVIXY_MODE=poll` in the process environment (in `.env` when using Docker Compose) and restart. The variable overrides `navixy.mode` in the YAML, the websocket is not opened, and failover stays off. The running process does not reload it. Unset the variable and restart to follow the YAML mode again.
