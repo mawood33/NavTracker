@@ -185,10 +185,15 @@ collection `tracks` is a FeatureCollection of points (GeoJSON coordinates
 are longitude, latitude). All three require the read token when one is
 configured. The write token also grants read.
 
+`GET /health` `fixes` is how many of these are still in memory. Nothing
+else slices that list to 100.
+
 `ANALYTICS_FIX_RETENTION_SECONDS` (default 86400, `0` disables the window)
 drops fixes older than that many seconds before each vehicle's newest fix.
 `ANALYTICS_MAX_FIXES_PER_VEHICLE` (default 100, `0` disables the cap) then
-keeps the newest remaining fixes for that vehicle.
+keeps the newest remaining fixes for that vehicle. The default 100 is per
+vehicle. `CHAT_SURFER_READ_PAGE_SIZE` (default 100) is the search and
+`numAfter` page size, not this cap.
 
 ## Diffs and retract
 
@@ -204,7 +209,9 @@ omission the client has to guess.
 `type: retract` carries `message_id` and `tracks` (the fixes just removed).
 Drop every track whose `origin_id` equals `message_id`, and every track
 listed in `tracks`. The stored snapshot used for a new WebSocket client
-drops those fixes immediately. The log line is the id only.
+drops those fixes immediately. A data-spill id that is not in memory is
+not retracted. The id is logged at DEBUG. The INFO line is one per spill
+page and reports how many ids came back and how many were retracted.
 
 ## Consumers
 

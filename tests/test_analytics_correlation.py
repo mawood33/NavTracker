@@ -377,6 +377,18 @@ def test_checked_in_analytics_defaults():
     assert settings.chat_speed_unit == "kmh"
 
 
+def test_local_env_overrides_fix_limits_and_backfill(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("APP_ENV", "development")
+    monkeypatch.setenv("CHAT_SURFER_API_KEY", "dummy")
+    monkeypatch.setenv("CHAT_SURFER_BACKFILL_MINUTES", "57600")
+    monkeypatch.setenv("ANALYTICS_FIX_RETENTION_SECONDS", "3024000")
+    monkeypatch.setenv("ANALYTICS_MAX_FIXES_PER_VEHICLE", "5000")
+    settings = load_analytics_settings()
+    assert settings.chat_backfill_minutes == 57600
+    assert settings.fix_retention_seconds == 3024000
+    assert settings.max_fixes_per_vehicle == 5000
+
+
 def test_chat_speed_unit_env_switches_analytics_to_mps(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("APP_ENV", "development")
     monkeypatch.setenv("CHAT_SURFER_API_KEY", "dummy")

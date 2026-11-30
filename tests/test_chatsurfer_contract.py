@@ -48,14 +48,24 @@ class _Http:
         self.get_result: _Response | None = None
         self.post_result: _Response | None = None
         self.posts: list[_Response] = []
+        self.gets: list[_Response] = []
+        self.post_params: list[dict[str, str] | None] = []
 
     async def get(self, url: str, params: dict[str, str] | None = None) -> _Response:
         self.calls.append(("GET", url, params))
+        if self.gets:
+            return self.gets.pop(0)
         assert self.get_result is not None
         return self.get_result
 
-    async def post(self, url: str, json: object = None) -> _Response:
+    async def post(
+        self,
+        url: str,
+        json: object = None,
+        params: dict[str, str] | None = None,
+    ) -> _Response:
         self.calls.append(("POST", url, json))
+        self.post_params.append(params)
         if self.posts:
             return self.posts.pop(0)
         if self.post_result is not None:
@@ -283,9 +293,15 @@ def test_tags_markdown_and_scrub(caplog: pytest.LogCaptureFixture) -> None:
     event = queue.get_nowait()
     assert event["type"] == "retract"
     assert event["message_id"] == "m1"
-    with caplog.at_level("INFO"):
+    with caplog.at_level("DEBUG"):
         service._ingest.retract("m1")
     assert "scrubbed m1" in caplog.text
+    info = [
+        record.message
+        for record in caplog.records
+        if record.levelname == "INFO" and "scrubbed m1" in record.message
+    ]
+    assert info == []
     assert "trucks transferred" not in caplog.text
 
 

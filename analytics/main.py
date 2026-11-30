@@ -25,6 +25,14 @@ def main() -> None:
         settings.clairvoyant_mode,
         list(truth_read_rooms(settings)),
     )
+    logger.info(
+        "Analytics limits backfill_minutes=%s fix_retention_seconds=%s "
+        "max_fixes_per_vehicle=%s chat_page_size=%s",
+        settings.chat_backfill_minutes,
+        settings.fix_retention_seconds,
+        settings.max_fixes_per_vehicle,
+        settings.chat_page_size,
+    )
 
     async def _run() -> None:
         server = asyncio.create_task(
