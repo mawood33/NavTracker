@@ -238,6 +238,7 @@ def test_room_list_pages_with_page_and_size() -> None:
             },
         ),
         _Response(200, {"messages": [_chat_fix("c", "t3", _when(3))]}),
+        _Response(200, {"messages": []}),
     ]
     service = _service(http, chat_backfill_minutes=0, chat_page_size=2)
 
@@ -248,6 +249,7 @@ def test_room_list_pages_with_page_and_size() -> None:
     params = [call[2] for call in http.calls if call[0] == "GET"]
     assert params[0] == {"page": "1", "size": "2"}
     assert params[1] == {"page": "2", "size": "2"}
+    assert params[2] == {"numAfter": "0", "numBefore": "2"}
 
 
 def test_room_page_query_falls_back_when_rejected() -> None:
@@ -255,6 +257,7 @@ def test_room_page_query_falls_back_when_rejected() -> None:
     http.gets = [
         _Response(400, {"code": 400, "message": "page", "fieldErrors": []}),
         _Response(200, {"messages": [_chat_fix("a", "t", _when(1))]}),
+        _Response(200, {"messages": []}),
     ]
     service = _service(http, chat_backfill_minutes=0, chat_page_size=2)
 
@@ -263,6 +266,46 @@ def test_room_page_query_falls_back_when_rejected() -> None:
     assert [fix.origin_id for fix in service._fixes] == ["a"]
     assert http.calls[0][2] == {"page": "1", "size": "2"}
     assert http.calls[1][2] is None
+
+
+def test_short_room_page_reads_older_messages() -> None:
+    http = _Http()
+    http.gets = [
+        _Response(
+            200,
+            {
+                "messages": [
+                    _chat_fix("new", "t1", _when(1)),
+                    _chat_fix("mid", "t2", _when(2)),
+                ]
+            },
+        ),
+        _Response(200, {"messages": [_chat_fix("old", "t3", _when(30))]}),
+    ]
+    service = _service(http, chat_backfill_minutes=0, chat_page_size=100)
+
+    asyncio.run(service.poll_chat())
+
+    assert sorted(fix.origin_id for fix in service._fixes) == ["mid", "new", "old"]
+    assert http.calls[0][2] == {"page": "1", "size": "100"}
+    assert http.calls[1][2] == {"numAfter": "0", "numBefore": "100"}
+    assert str(http.calls[1][1]).endswith("/api/chat/messages/mid")
+
+
+def test_search_puts_the_configured_room_under_domains() -> None:
+    http = _Http()
+    http.post_result = _Response(200, {"messages": [], "nextCursorMark": "*", "total": 0})
+    service = _service(http, chat_backfill_minutes=60)
+
+    asyncio.run(service._ingest.backfill_configured())
+
+    body = http.calls[0][2]
+    assert isinstance(body, dict)
+    assert body["roomFilter"] == {"domains": {"chatsurferxmppunclass": ["freedom_flag"]}}
+    window = body["timeFilter"]
+    assert isinstance(window, dict)
+    assert str(window["startDateTime"]).endswith("Z")
+    assert str(window["endDateTime"]).endswith("Z")
 
 
 def test_repeated_room_page_walks_older_ids() -> None:

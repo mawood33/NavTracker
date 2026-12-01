@@ -177,6 +177,24 @@ class IngestService:
             self.add_messages(found)
         return {"accepted": len(found)}
 
+    async def backfill_configured(self) -> None:
+        """Search the GPS truth room once, before websocket or poll.
+
+        The socket does not replay history. A CONNECTED frame that arrives
+        after failover must not be the only read, or the lookback never runs.
+        """
+
+        state = self._state
+        if state.chat is None or not state.settings.chat_read_enabled:
+            return
+        if state.settings.chat_backfill_minutes <= 0:
+            return
+        for room in truth_read_rooms(state.settings):
+            memory = state._room_memory.setdefault(room, RoomMemory())
+            if memory.backfilled:
+                continue
+            await self._backfill(room, memory)
+
     async def poll_chat(self) -> list[GpsFix]:
         state = self._state
         if state.chat is None or not state.settings.chat_read_enabled:
@@ -381,7 +399,6 @@ class IngestService:
         page = 1
         bare = False
         rate_retries = 0
-        exhausted = False
         while page <= _MAX_ROOM_PAGES:
             await _honor_rate(client)
             try:
@@ -399,28 +416,21 @@ class IngestService:
                 if exc.kind == "empty" and pages == 0:
                     raise
                 if exc.kind == "empty":
-                    exhausted = True
                     break
                 raise
             rate_retries = 0
             pages += 1
             fresh = _unseen(batch, seen)
             found.extend(fresh)
-            short = len(batch) < list_size
-            if bare:
-                # A bare read has no page query. A full page still has older
-                # messages reachable with numBefore.
-                exhausted = short or not fresh
+            if bare or not batch or not fresh:
                 break
-            if short:
-                exhausted = True
-                break
-            if not fresh:
-                # The same page came back. page/size is not advancing.
-                exhausted = False
+            if len(batch) < list_size:
+                # page/size is not a documented parameter on the room list.
+                # A short page (50 messages when size was 100) is the recent
+                # slice, not proof that older messages do not exist.
                 break
             page += 1
-        if not exhausted:
+        if found:
             pages += await self._page_before(client, room, found, seen, configured)
         logger.info(
             "ChatSurfer room read room=%s pages=%s messages=%s",

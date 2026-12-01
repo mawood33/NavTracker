@@ -442,7 +442,9 @@ That page talks to port 8080. It is not the TransloadOracle map.
 | `ChatSurfer room read room=... pages=... messages=...` | Room list, or a forward poll that took more than one page. |
 | `ChatSurfer scrub page=... ids=... retracted=...` | One data-spill page. `retracted` is how many of those ids were in memory. |
 | `scrubbed <id>` at DEBUG | That id was retracted, or it was on a spill page and was not stored. |
-| `ChatSurfer backfill failed` with `field_errors=` | `POST /api/chatsearch/messages/search` was refused. `field_errors` names the field and the validation message. `rejectedValue` is not logged. |
+| `ChatSurfer backfill failed` with `field_errors=` | `POST /api/chatsearch/messages/search` was refused. `field_errors` names the field and the validation message. `rejectedValue` is not logged. `roomFilter.domains` NotEmpty means the domains map was missing. |
+| `ChatSurfer STOMP heart-beat while waiting for CONNECTED` | The WebSocket is open and `CONNECTED` has not arrived yet. The client sends a newline and keeps waiting, up to 30 seconds. |
+| `ChatSurfer STOMP connected elapsed=` | The STOMP handshake finished. The startup search has already run. |
 | `navtracker.positions` `decision=publish` | The worker accepted a fix and is publishing it. `duplicate` and `drop` are the other decisions. |
 
 ### Map refresh

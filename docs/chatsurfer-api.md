@@ -37,10 +37,12 @@ exist or has no messages.** That is an empty room (`empty_or_missing` on
 
 There is no documented `limit` or `since` query on this route. The first
 read still sends `page` and `size`, the same pair as data spill (`page`
-1..1000, `size` 1..100). Pages continue until a short page, a repeated
-page, or page 1000. A 400 on that query is retried once with no query
-string. When the list is still a full page, older messages are read from
-the oldest id. After a message id is known, the next page is:
+1..1000, `size` 1..100). Further pages are requested while each page is
+full. A page shorter than `size` is not the end of the room: the live
+server returned 50 messages for `size=100`, which is the recent slice.
+Older messages are then read from the oldest id. A 400 on `page` is
+retried once with no query string, and that result is walked the same
+way. After a message id is known, the next page is:
 
 `GET /api/chat/messages/{messageId}?numAfter=N&numBefore=0`
 
@@ -62,7 +64,9 @@ INFO line for a multi-page read is
 
 ```json
 {
-  "roomFilter": {"<domainId>": ["<roomName>"]},
+  "roomFilter": {
+    "domains": {"<domainId>": ["<roomName>"]}
+  },
   "timeFilter": {
     "startDateTime": "YYYY-MM-DDTHH:MM:SSZ",
     "endDateTime": "YYYY-MM-DDTHH:MM:SSZ"
@@ -74,10 +78,14 @@ INFO line for a multi-page read is
 }
 ```
 
-`roomFilter` maps a domain id to an array of room names
-(`ChatMessageSearchCriteriaDomainFilterSchema`). An empty array means
-every room in that domain. A value shaped as `{"properties": ["room"]}`
-is a field validation error (HTTP 400). `limit` is 1..1000 (default 100)
+`roomFilter.domains` is required and must not be empty. It maps a domain
+id to an array of room names. The domain id and room name are the
+configured ChatSurfer values (`CHAT_SURFER_DOMAIN_ID`, and
+`CHAT_SURFER_ROOM_NAME` or `CHAT_SURFER_ROOM_NAME_ENCRYPTED`). A body
+that puts the map directly on `roomFilter` is HTTP 400
+`roomFilter.domains` NotEmpty. A value shaped as `{"properties": ["room"]}`
+is a field validation error (HTTP 400, must be an array). `limit` is
+1..1000 (default 100)
 and is `CHAT_SURFER_READ_PAGE_SIZE`. Times are UTC
 `YYYY-MM-DDTHH:MM:SSZ`. The schema type is `date-time`; fractional
 seconds are not required. The startup lookback keeps requesting pages
@@ -146,19 +154,23 @@ and never answer `CONNECT`.
 
 Send a heart-beat at least every 15 seconds and accept server heart-beats.
 A heart-beat is a newline. This client sends one after 10 seconds of
-silence so it stays inside that limit. A newline that arrives before
-`CONNECTED` is a heart-beat, not a rejected `CONNECT`. A failure is logged
-at WARNING with the exception type, the message, and the close code and
-reason when the peer sends them. Topics:
+silence so it stays inside that limit, including while it is waiting for
+`CONNECTED`. The socket can finish the WebSocket handshake and still
+answer `CONNECTED` after 15 seconds, so the wait is 30 seconds. A newline
+that arrives before `CONNECTED` is a heart-beat, not a rejected `CONNECT`.
+A failure is logged at WARNING with the exception type, the message, and
+the close code and reason when the peer sends them. Topics:
 
 - `/topic/chat-messages-room/{domainId}/{roomName}`
 - `/topic/chat-messages-domain/{domainId}`
 - `/topic/chat-messages-geotagged-room/{domainId}/{roomName}`
 - `/topic/chat-messages-scrubbed`
 
-`CHAT_SURFER_INGEST_MODE` is `websocket` (default) or `poll`. Websocket
-failures back off, then REST polling runs while a probe tries the socket
-again. `poll` never opens the socket. The API key and client certificate
+`CHAT_SURFER_INGEST_MODE` is `websocket` (default) or `poll`. The startup
+search runs before either transport. The socket does not replay history,
+so a later `CONNECTED` does not replace the lookback. Websocket failures
+back off, then REST polling runs while a probe tries the socket again.
+`poll` never opens the socket. The API key and client certificate
 are on the websocket handshake. `/health` `ingest.chat.mode` is `disabled`
 when reads are off, `websocket` while the socket is the source, and `poll`
 after failover or when the mode is `poll`.

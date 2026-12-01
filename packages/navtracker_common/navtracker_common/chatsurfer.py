@@ -423,10 +423,12 @@ class ChatSurferApiClient:
             "startDateTime": _iso(start),
             "endDateTime": _iso(end),
         }
-        # roomFilter values are arrays of room names. A DomainFilterDetail
-        # object ({"properties": [...]}) is a field validation error (HTTP 400).
+        # ``domains`` is required. A missing or empty map is HTTP 400
+        # ``roomFilter.domains`` NotEmpty. Each value is an array of room
+        # names. A DomainFilterDetail object ({"properties": [...]}) is a
+        # type error.
         payload: dict[str, object] = {
-            "roomFilter": {self.domain_id: [room_name]},
+            "roomFilter": search_room_filter(self.domain_id, room_name),
             "timeFilter": window,
             "limit": page_limit,
             "includePrivateRooms": include_private,
@@ -940,6 +942,17 @@ class SearchStep:
     start: datetime | None = None
     end: datetime | None = None
     time_filter: dict[str, object] | None = None
+
+
+def search_room_filter(domain_id: str, room_name: str) -> dict[str, object]:
+    """``roomFilter`` for ``POST /api/chatsearch/messages/search``.
+
+    ChatSurfer 4.24 requires ``domains``: a map of domain id to room names.
+    The live server answers ``roomFilter.domains`` NotEmpty when that map
+    is missing. The domain id and room name come from configuration.
+    """
+
+    return {"domains": {domain_id: [room_name]}}
 
 
 def search_message_entries(body: object) -> list[object]:
