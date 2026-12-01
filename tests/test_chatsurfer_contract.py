@@ -48,14 +48,24 @@ class _Http:
         self.get_result: _Response | None = None
         self.post_result: _Response | None = None
         self.posts: list[_Response] = []
+        self.gets: list[_Response] = []
+        self.post_params: list[dict[str, str] | None] = []
 
     async def get(self, url: str, params: dict[str, str] | None = None) -> _Response:
         self.calls.append(("GET", url, params))
+        if self.gets:
+            return self.gets.pop(0)
         assert self.get_result is not None
         return self.get_result
 
-    async def post(self, url: str, json: object = None) -> _Response:
+    async def post(
+        self,
+        url: str,
+        json: object = None,
+        params: dict[str, str] | None = None,
+    ) -> _Response:
         self.calls.append(("POST", url, json))
+        self.post_params.append(params)
         if self.posts:
             return self.posts.pop(0)
         if self.post_result is not None:
@@ -186,12 +196,14 @@ def test_incremental_page_and_search_cursor() -> None:
         assert first["nextCursorMark"] == "cursor-1"
         body = http.calls[1][2]
         assert isinstance(body, dict)
-        assert body["roomFilter"] == {"chatsurferxmppunclass": ["room"]}
+        assert body["roomFilter"] == {"domains": {"chatsurferxmppunclass": ["room"]}}
         assert body["timeFilter"] == {
             "startDateTime": "2026-01-01T00:00:00Z",
             "endDateTime": "2026-01-01T00:00:00Z",
         }
-        assert "properties" not in body["roomFilter"]["chatsurferxmppunclass"]
+        domains = body["roomFilter"]["domains"]
+        assert isinstance(domains, dict)
+        assert "properties" not in domains["chatsurferxmppunclass"]
         assert body["limit"] == 100
         assert "cursor" not in body
         window = first["searchTimeFilter"]
@@ -283,9 +295,15 @@ def test_tags_markdown_and_scrub(caplog: pytest.LogCaptureFixture) -> None:
     event = queue.get_nowait()
     assert event["type"] == "retract"
     assert event["message_id"] == "m1"
-    with caplog.at_level("INFO"):
+    with caplog.at_level("DEBUG"):
         service._ingest.retract("m1")
     assert "scrubbed m1" in caplog.text
+    info = [
+        record.message
+        for record in caplog.records
+        if record.levelname == "INFO" and "scrubbed m1" in record.message
+    ]
+    assert info == []
     assert "trucks transferred" not in caplog.text
 
 
@@ -372,6 +390,48 @@ def test_stomp_fake_server_delivers_a_message() -> None:
         assert joined.count("CONNECT\n") >= 1
 
     asyncio.run(scenario())
+
+
+def test_late_connected_is_accepted_after_a_heart_beat(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from analytics.infrastructure import chat_ws
+
+    monkeypatch.setattr(chat_ws, "HEARTBEAT_INTERVAL_SECONDS", 0.05)
+    monkeypatch.setattr(chat_ws, "CONNECT_TIMEOUT_SECONDS", 1.0)
+
+    async def scenario() -> None:
+        async def handler(socket: websockets.ServerConnection) -> None:
+            raw = await socket.recv()
+            assert isinstance(raw, str)
+            assert raw.startswith("CONNECT\n")
+            await asyncio.sleep(0.12)
+            await socket.send("CONNECTED\nversion:1.2\nheart-beat:10000,10000\n\n\x00")
+            try:
+                while True:
+                    await socket.recv()
+            except Exception:
+                return
+
+        server = await websockets.serve(handler, "127.0.0.1", 0)
+        sockets = server.sockets
+        assert sockets
+        port = sockets[0].getsockname()[1]
+        client = _client(_Http())
+        client.base_url = f"http://127.0.0.1:{port}"
+        stream = ChatStompStream(client, ("#room",), api_key="super-secret-chat-key")
+        try:
+            subscription = await stream.connect()
+        finally:
+            server.close()
+            await server.wait_closed()
+        await subscription.close()
+
+    with caplog.at_level("INFO"):
+        asyncio.run(scenario())
+    assert "heart-beat while waiting for CONNECTED" in caplog.text
+    assert "ChatSurfer STOMP connected" in caplog.text
 
 
 def test_stomp_close_logs_code_and_reason(caplog: pytest.LogCaptureFixture) -> None:

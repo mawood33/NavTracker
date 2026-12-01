@@ -40,7 +40,21 @@ from analytics.domain.tacrep_parse import parse_exercise_text
 from analytics.domain.templates import Tasking, link_responses
 from analytics.domain.timeutil import ensure_utc, valid_position
 from analytics.domain.tracks import GpsFix, fix_from_mapping, link16_vehicle_id
-from navtracker_common.chatsurfer import ChatReadError, ChatRoomMessage, backfill_window
+from navtracker_common.chatsurfer import (
+    ChatReadError,
+    ChatRoomMessage,
+    ChatSurferApiClient,
+    backfill_window,
+    next_search_step,
+    search_message_entries,
+    slide_search_window,
+)
+from navtracker_common.timeutil import format_zulu
+
+_MAX_SEARCH_PAGES = 10_000
+_MAX_ROOM_PAGES = 1_000
+_RATE_RETRIES = 5
+_SPILL_PAGE_SIZE = 100
 
 logger = logging.getLogger(__name__)
 
@@ -163,6 +177,24 @@ class IngestService:
             self.add_messages(found)
         return {"accepted": len(found)}
 
+    async def backfill_configured(self) -> None:
+        """Search the GPS truth room once, before websocket or poll.
+
+        The socket does not replay history. A CONNECTED frame that arrives
+        after failover must not be the only read, or the lookback never runs.
+        """
+
+        state = self._state
+        if state.chat is None or not state.settings.chat_read_enabled:
+            return
+        if state.settings.chat_backfill_minutes <= 0:
+            return
+        for room in truth_read_rooms(state.settings):
+            memory = state._room_memory.setdefault(room, RoomMemory())
+            if memory.backfilled:
+                continue
+            await self._backfill(room, memory)
+
     async def poll_chat(self) -> list[GpsFix]:
         state = self._state
         if state.chat is None or not state.settings.chat_read_enabled:
@@ -190,9 +222,10 @@ class IngestService:
         if client is None or not state.settings.chat_read_enabled:
             return
         page = 1
-        while page <= 1000:
+        while page <= _MAX_ROOM_PAGES:
+            await _honor_rate(client)
             try:
-                ids = await client.scrubbed_page(page, 100)
+                ids = await client.scrubbed_page(page, _SPILL_PAGE_SIZE)
             except ChatReadError as exc:
                 if exc.kind != "rate":
                     logger.warning(
@@ -202,10 +235,21 @@ class IngestService:
                     )
                 return
             fresh = [item for item in ids if item not in state._scrubbed_ids]
+            retracted = 0
             for message_id in fresh:
-                self.retract(message_id)
                 state._scrubbed_ids.add(message_id)
-            if len(ids) < 100:
+                if not self._holds_message(message_id):
+                    logger.debug("scrubbed %s", message_id)
+                    continue
+                self.retract(message_id)
+                retracted += 1
+            logger.info(
+                "ChatSurfer scrub page=%s ids=%s retracted=%s",
+                page,
+                len(ids),
+                retracted,
+            )
+            if len(ids) < _SPILL_PAGE_SIZE:
                 return
             page += 1
 
@@ -247,7 +291,7 @@ class IngestService:
                 "tracks": [track_document(fix) for fix in removed],
             }
         )
-        logger.info("scrubbed %s", message_id)
+        logger.debug("scrubbed %s", message_id)
 
     async def poll_report_layers(self) -> list[Report]:
         state = self._state
@@ -270,7 +314,7 @@ class IngestService:
             if not memory.backfilled:
                 await self._backfill(room, memory)
             since = memory.last_id or cursors.get(room) or None
-            messages = await client.read_room(room, since=since)
+            messages = await self._read_room_messages(client, room, since)
         except ChatReadError as exc:
             if exc.kind == "empty":
                 state._chat_reads.record_empty(room)
@@ -291,6 +335,203 @@ class IngestService:
             cursors[room] = memory.last_id
         return fixes, reports
 
+    def _holds_message(self, message_id: str) -> bool:
+        """True when this process stored anything derived from ``message_id``.
+
+        The data-spill list is every scrubbed id, not only this room. An id
+        that is not here is left alone so a spill page cannot drop fixes.
+        """
+
+        if not message_id:
+            return False
+        state = self._state
+        if any(fix.origin_id == message_id for fix in state._fixes):
+            return True
+        if any(
+            message.chat_message_id == message_id or message.source_message_id == message_id
+            for message in state._messages
+        ):
+            return True
+        if any(
+            report.message_id == message_id or report.chat_message_id == message_id
+            for report in state._reports
+        ):
+            return True
+        if any(task.chat_message_id == message_id for task in state._taskings):
+            return True
+        for memory in state._room_memory.values():
+            if message_id in memory.revisions:
+                return True
+        snapshot = state.hub.latest_snapshot()
+        if snapshot is None:
+            return False
+        tracks = snapshot.get("tracks")
+        if not isinstance(tracks, list):
+            return False
+        return any(
+            isinstance(item, dict) and item.get("origin_id") == message_id for item in tracks
+        )
+
+    async def _read_room_messages(
+        self,
+        client: ChatSurferApiClient,
+        room: str,
+        since: str | None,
+    ) -> list[ChatRoomMessage]:
+        if not getattr(client, "supports_room_paging", False):
+            return await client.read_room(room, since=since)
+        if since:
+            return await self._page_forward(client, room, since)
+        return await self._page_room(client, room)
+
+    async def _page_room(
+        self,
+        client: ChatSurferApiClient,
+        room: str,
+    ) -> list[ChatRoomMessage]:
+        """Walk ``page``/``size``, then older ids with ``numBefore``."""
+
+        configured = _bounded_page(self._state.settings.chat_page_size, 1000)
+        list_size = min(configured, _SPILL_PAGE_SIZE)
+        found: list[ChatRoomMessage] = []
+        seen: set[str] = set()
+        pages = 0
+        page = 1
+        bare = False
+        rate_retries = 0
+        while page <= _MAX_ROOM_PAGES:
+            await _honor_rate(client)
+            try:
+                if bare:
+                    batch = await client.read_room(room, limit=list_size)
+                else:
+                    batch = await client.read_room(room, limit=list_size, page=page)
+            except ChatReadError as exc:
+                if exc.kind == "rate" and rate_retries < _RATE_RETRIES:
+                    rate_retries += 1
+                    continue
+                if exc.status_code == 400 and page == 1 and not bare:
+                    bare = True
+                    continue
+                if exc.kind == "empty" and pages == 0:
+                    raise
+                if exc.kind == "empty":
+                    break
+                raise
+            rate_retries = 0
+            pages += 1
+            fresh = _unseen(batch, seen)
+            found.extend(fresh)
+            if bare or not batch or not fresh:
+                break
+            if len(batch) < list_size:
+                # page/size is not a documented parameter on the room list.
+                # A short page (50 messages when size was 100) is the recent
+                # slice, not proof that older messages do not exist.
+                break
+            page += 1
+        if found:
+            pages += await self._page_before(client, room, found, seen, configured)
+        logger.info(
+            "ChatSurfer room read room=%s pages=%s messages=%s",
+            room,
+            pages,
+            len(found),
+        )
+        return found
+
+    async def _page_before(
+        self,
+        client: ChatSurferApiClient,
+        room: str,
+        found: list[ChatRoomMessage],
+        seen: set[str],
+        size: int,
+    ) -> int:
+        pages = 0
+        anchors: set[str] = set()
+        window_start = _backfill_start(self._state.settings.chat_backfill_minutes)
+        rate_retries = 0
+        while pages < _MAX_ROOM_PAGES:
+            oldest = _oldest_message(found)
+            if oldest is None or not oldest.message_id or oldest.message_id in anchors:
+                return pages
+            if _at_or_before(oldest, window_start):
+                return pages
+            anchors.add(oldest.message_id)
+            await _honor_rate(client)
+            try:
+                batch = await client.read_room(
+                    room,
+                    since=oldest.message_id,
+                    limit=size,
+                    num_before=size,
+                )
+            except ChatReadError as exc:
+                if exc.kind == "rate" and rate_retries < _RATE_RETRIES:
+                    rate_retries += 1
+                    anchors.discard(oldest.message_id)
+                    continue
+                if exc.kind == "empty":
+                    return pages
+                raise
+            rate_retries = 0
+            pages += 1
+            fresh = [
+                message
+                for message in _unseen(batch, seen)
+                if message.message_id != oldest.message_id
+            ]
+            if not fresh or _none_older(fresh, oldest):
+                return pages
+            found.extend(fresh)
+            if not _page_full(len(batch), size):
+                return pages
+        return pages
+
+    async def _page_forward(
+        self,
+        client: ChatSurferApiClient,
+        room: str,
+        since: str,
+    ) -> list[ChatRoomMessage]:
+        size = _bounded_page(self._state.settings.chat_page_size, 1000)
+        found: list[ChatRoomMessage] = []
+        seen: set[str] = set()
+        cursor = since
+        seen_cursors: set[str] = set()
+        pages = 0
+        rate_retries = 0
+        while cursor and cursor not in seen_cursors and pages < _MAX_ROOM_PAGES:
+            seen_cursors.add(cursor)
+            await _honor_rate(client)
+            try:
+                batch = await client.read_room(room, since=cursor, limit=size)
+            except ChatReadError as exc:
+                if exc.kind == "rate" and rate_retries < _RATE_RETRIES:
+                    rate_retries += 1
+                    seen_cursors.discard(cursor)
+                    continue
+                raise
+            rate_retries = 0
+            pages += 1
+            fresh = _unseen(batch, seen)
+            found.extend(fresh)
+            if not _page_full(len(batch), size) or not fresh:
+                break
+            newest = _newest_message(fresh) or _newest_message(batch)
+            if newest is None or not newest.message_id or newest.message_id == cursor:
+                break
+            cursor = newest.message_id
+        if pages > 1:
+            logger.info(
+                "ChatSurfer room read room=%s pages=%s messages=%s",
+                room,
+                pages,
+                len(found),
+            )
+        return found
+
     async def _backfill(self, room: str, memory: RoomMemory) -> None:
         state = self._state
         client = state.chat
@@ -302,47 +543,143 @@ class IngestService:
         ):
             return
         start, end = backfill_window(state.settings.chat_backfill_minutes, datetime.now(UTC))
+        limit = _bounded_page(state.settings.chat_page_size, 1000)
+        logger.info(
+            "ChatSurfer backfill starting room=%s window=%s..%s",
+            room,
+            format_zulu(start),
+            format_zulu(end),
+        )
+        pages, messages = await self._search_window(client, room, start, end, limit)
+        logger.info(
+            "ChatSurfer backfill room=%s pages=%s messages=%s",
+            room,
+            pages,
+            messages,
+        )
+
+    async def _search_window(
+        self,
+        client: ChatSurferApiClient,
+        room: str,
+        start: datetime,
+        end: datetime,
+        limit: int,
+    ) -> tuple[int, int]:
         cursor = ""
-        seen: set[str] = set()
-        window: dict[str, object] | None = None
-        logger.info("ChatSurfer backfill starting room=%s", room)
-        while True:
+        search_after: object = None
+        page = 0
+        use_page = False
+        page_ignored = False
+        window_start = start
+        window_end = end
+        time_filter: dict[str, object] | None = None
+        seen_ids: set[str] = set()
+        seen_tokens: set[str] = set()
+        last_stamps: list[datetime] = []
+        pages = 0
+        total_messages = 0
+        rate_retries = 0
+        stalls = 0
+        while pages < _MAX_SEARCH_PAGES:
+            await _honor_rate(client)
+            request_limit = min(limit, _SPILL_PAGE_SIZE) if use_page else limit
             try:
-                page = await client.search_messages(
+                body = await client.search_messages(
                     room_name=room,
-                    start=start,
-                    end=end,
-                    limit=state.settings.chat_page_size,
+                    start=window_start,
+                    end=window_end,
+                    limit=request_limit,
                     cursor=cursor,
-                    time_filter=window,
+                    search_after=search_after,
+                    page=page if use_page else 0,
+                    time_filter=time_filter,
                 )
             except ChatReadError as exc:
-                if exc.kind != "rate":
+                if exc.kind == "rate" and rate_retries < _RATE_RETRIES:
+                    rate_retries += 1
+                    continue
+                if exc.status_code == 400 and (use_page or _search_after_set(search_after)):
                     logger.warning(
-                        "ChatSurfer backfill failed status=%s path=%s room=%s field_errors=%s",
-                        exc.status_code,
-                        exc.path,
+                        "ChatSurfer backfill page rejected status=400 room=%s field_errors=%s",
                         room,
                         exc.field_errors,
                     )
-                return
-            raw = page.get("messages", [])
-            decoded: list[ChatRoomMessage] = []
-            if isinstance(raw, list):
-                for item in raw:
-                    if isinstance(item, dict):
-                        decoded.append(client._decode_room_message(item, room, client.read_spec))
-            if decoded:
-                self.consume_messages(room, decoded)
-            returned = page.get("searchTimeFilter")
-            if isinstance(returned, dict):
-                window = {str(key): value for key, value in returned.items()}
-            mark = page.get("nextCursorMark")
-            text = mark if isinstance(mark, str) else ""
-            if not text or text == "*" or text == cursor or text in seen:
-                return
-            seen.add(text)
-            cursor = text
+                    use_page = False
+                    page_ignored = True
+                    search_after = None
+                    cursor = ""
+                    page = 0
+                    slid = slide_search_window(window_start, window_end, last_stamps)
+                    if slid is None:
+                        break
+                    window_start, window_end = slid
+                    time_filter = _window_filter(time_filter, window_start, window_end)
+                    continue
+                logger.warning(
+                    "ChatSurfer backfill failed status=%s path=%s room=%s field_errors=%s",
+                    exc.status_code,
+                    exc.path,
+                    room,
+                    exc.field_errors,
+                )
+                break
+            rate_retries = 0
+            pages += 1
+            decoded = _decode_search(client, room, body)
+            fresh = _unseen(decoded, seen_ids)
+            if fresh:
+                self.consume_messages(room, fresh)
+                stalls = 0
+            else:
+                stalls += 1
+            if stalls >= 2:
+                break
+            received = len(search_message_entries(body))
+            total_messages += received
+            last_stamps = [
+                message.timestamp for message in decoded if message.timestamp is not None
+            ]
+            # A server that caps a page at 100 still fills that page when the
+            # caller asked for more. Treat 100 as a full page in that case.
+            step_limit = request_limit
+            if request_limit > _SPILL_PAGE_SIZE and received == _SPILL_PAGE_SIZE:
+                step_limit = _SPILL_PAGE_SIZE
+            step = next_search_step(
+                body,
+                limit=step_limit,
+                cursor=cursor,
+                search_after=search_after,
+                page=page,
+                use_page=use_page,
+                page_ignored=page_ignored,
+                window_start=window_start,
+                window_end=window_end,
+                seen_count=len(seen_ids),
+                new_count=len(fresh),
+                stamps=last_stamps,
+                seen_tokens=seen_tokens,
+                time_filter=time_filter,
+            )
+            if step.done:
+                break
+            cursor = step.cursor
+            search_after = step.search_after
+            page = step.page
+            use_page = step.use_page
+            page_ignored = step.page_ignored
+            if step.time_filter is not None:
+                time_filter = step.time_filter
+            if step.start is not None and step.end is not None:
+                window_start = step.start
+                window_end = step.end
+        else:
+            logger.warning(
+                "ChatSurfer backfill stopped at page cap room=%s pages=%s",
+                room,
+                pages,
+            )
+        return pages, total_messages
 
     def consume_messages(
         self,
@@ -575,4 +912,125 @@ def _json_object(body: str) -> dict[str, object] | None:
     if isinstance(payload, dict):
         return payload
     return None
+
+
+def _bounded_page(value: int, cap: int) -> int:
+    if value < 1:
+        return 1
+    if value > cap:
+        return cap
+    return value
+
+
+def _page_full(count: int, requested: int) -> bool:
+    """True when the server returned a full page.
+
+    ``requested`` may be up to 1000. A response of exactly 100 is also full
+    when a larger page was requested, because room and spill reads cap
+    ``size`` at 100.
+    """
+
+    if requested > 0 and count >= requested:
+        return True
+    return requested > _SPILL_PAGE_SIZE and count >= _SPILL_PAGE_SIZE
+
+
+async def _honor_rate(client: ChatSurferApiClient) -> None:
+    """Wait out a spent token bucket before the next ChatSurfer call.
+
+    ``rate_remaining`` is the last ``X-RateLimit-UserRemaining``. Zero defers
+    until ``X-RateLimit-UserReset``. The limiter also spaces calls and honors
+    a 429.
+    """
+
+    remaining = client.rate_remaining
+    if remaining is None or remaining > 0:
+        return
+    reset = client.rate_reset_seconds
+    seconds = 1.0 if reset is None else max(reset, 0.0)
+    client.rate_limiter.defer(seconds)
+
+
+def _unseen(batch: list[ChatRoomMessage], seen: set[str]) -> list[ChatRoomMessage]:
+    fresh: list[ChatRoomMessage] = []
+    for message in batch:
+        if message.message_id and message.message_id in seen:
+            continue
+        if message.message_id:
+            seen.add(message.message_id)
+        fresh.append(message)
+    return fresh
+
+
+def _oldest_message(messages: list[ChatRoomMessage]) -> ChatRoomMessage | None:
+    stamped = [message for message in messages if message.timestamp is not None]
+    if stamped:
+        return min(stamped, key=lambda message: ensure_utc(message.timestamp or _EPOCH))
+    if messages:
+        return messages[0]
+    return None
+
+
+def _newest_message(messages: list[ChatRoomMessage]) -> ChatRoomMessage | None:
+    stamped = [message for message in messages if message.timestamp is not None]
+    if stamped:
+        return max(stamped, key=lambda message: ensure_utc(message.timestamp or _EPOCH))
+    if messages:
+        return messages[-1]
+    return None
+
+
+def _at_or_before(message: ChatRoomMessage, start: datetime | None) -> bool:
+    if start is None or message.timestamp is None:
+        return False
+    return ensure_utc(message.timestamp) <= ensure_utc(start)
+
+
+def _none_older(messages: list[ChatRoomMessage], anchor: ChatRoomMessage) -> bool:
+    """True when every message is at or after ``anchor`` (not a backward page)."""
+
+    if anchor.timestamp is None:
+        return False
+    anchor_at = ensure_utc(anchor.timestamp)
+    for message in messages:
+        if message.timestamp is None or ensure_utc(message.timestamp) < anchor_at:
+            return False
+    return True
+
+
+def _backfill_start(minutes: float) -> datetime | None:
+    if minutes <= 0:
+        return None
+    start, _end = backfill_window(minutes, datetime.now(UTC))
+    return start
+
+
+def _search_after_set(value: object) -> bool:
+    return value not in (None, "", [])
+
+
+def _decode_search(
+    client: ChatSurferApiClient,
+    room: str,
+    body: object,
+) -> list[ChatRoomMessage]:
+    decoded: list[ChatRoomMessage] = []
+    for item in search_message_entries(body):
+        if isinstance(item, dict):
+            decoded.append(client._decode_room_message(item, room, client.read_spec))
+    return decoded
+
+
+def _window_filter(
+    current: dict[str, object] | None,
+    start: datetime,
+    end: datetime,
+) -> dict[str, object]:
+    merged: dict[str, object] = dict(current or {})
+    merged["startDateTime"] = format_zulu(start)
+    merged["endDateTime"] = format_zulu(end)
+    return merged
+
+
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 

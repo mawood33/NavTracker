@@ -44,6 +44,7 @@ class AnalysisLoop:
                 await asyncio.sleep(settings.chat_poll_seconds or 15)
         logger.info("ChatSurfer ingest starting mode=%s", settings.chat_ingest_mode)
         await self._warn_catalog()
+        await self._ingest.backfill_configured()
         policy = ChatFailover(
             max_attempts=settings.chat_failover_max_attempts,
             backoff_initial_seconds=settings.chat_failover_backoff_initial_seconds,

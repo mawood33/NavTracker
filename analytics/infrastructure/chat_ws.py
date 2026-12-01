@@ -28,7 +28,10 @@ HEARTBEAT = "\n"
 # ChatSurfer closes a client that does not heart-beat within 15 seconds.
 # Send sooner than that so a slow loop still meets the limit.
 HEARTBEAT_INTERVAL_SECONDS = 10.0
-CONNECT_TIMEOUT_SECONDS = 15.0
+# The socket can negotiate v12.stomp and still answer CONNECTED after the
+# first 15 seconds. Wait long enough for that, and send a heart-beat so a
+# silent client is not closed while it waits.
+CONNECT_TIMEOUT_SECONDS = 30.0
 STOMP_SUBPROTOCOLS = (
     Subprotocol("v12.stomp"),
     Subprotocol("v11.stomp"),
@@ -234,18 +237,34 @@ async def _expect_connected(
     secret: str,
 ) -> None:
     buffer = bytearray()
-    deadline = asyncio.get_running_loop().time() + CONNECT_TIMEOUT_SECONDS
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    deadline = started + CONNECT_TIMEOUT_SECONDS
     while True:
-        remaining = deadline - asyncio.get_running_loop().time()
+        remaining = deadline - loop.time()
         if remaining <= 0:
-            raise ChatConnectionError("ChatSurfer STOMP CONNECT was not answered")
-        try:
-            raw = await asyncio.wait_for(socket.recv(), timeout=remaining)
-        except TimeoutError as exc:
-            detail = describe_socket_failure(exc, secret=secret)
+            waited = int(CONNECT_TIMEOUT_SECONDS)
             raise ChatConnectionError(
-                f"ChatSurfer STOMP CONNECT was not answered ({detail})"
-            ) from exc
+                f"ChatSurfer STOMP CONNECT was not answered (waited {waited}s)"
+            )
+        try:
+            raw = await asyncio.wait_for(
+                socket.recv(),
+                timeout=min(remaining, HEARTBEAT_INTERVAL_SECONDS),
+            )
+        except TimeoutError:
+            try:
+                await socket.send(HEARTBEAT)
+            except Exception as exc:
+                detail = describe_socket_failure(exc, secret=secret)
+                raise ChatConnectionError(
+                    f"ChatSurfer STOMP CONNECT was not answered ({detail})"
+                ) from exc
+            logger.info(
+                "ChatSurfer STOMP heart-beat while waiting for CONNECTED elapsed=%ss",
+                int(loop.time() - started),
+            )
+            continue
         except Exception as exc:
             detail = describe_socket_failure(exc, secret=secret)
             raise ChatConnectionError(
@@ -256,7 +275,10 @@ async def _expect_connected(
             if frame.command == "":
                 continue
             if frame.command == "CONNECTED":
-                logger.info("ChatSurfer STOMP connected")
+                logger.info(
+                    "ChatSurfer STOMP connected elapsed=%ss",
+                    int(loop.time() - started),
+                )
                 return
             body = " ".join(frame.body.split())[:200]
             message = (

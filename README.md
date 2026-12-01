@@ -139,7 +139,7 @@ ChatSurfer reads stay off until `CHAT_SURFER_READ_ENABLED=true`. Analytics skips
 
 GPS truth fixes can arrive from the ChatSurfer truth room (`room_name` or `room_name_encrypted`, chosen by `CHAT_SURFER_ENCRYPTION_REQUIRED`) and, when enabled, from a Clairvoyant websocket with API failover. Uploaded reference files are not written to that room. Staging and production enable Clairvoyant with placeholder URLs. Development leaves it off. The Clairvoyant message shapes are assumed and documented in `analytics/infrastructure/clairvoyant.py`.
 
-ChatSurfer's read, search, websocket, and data-spill contract is summarized in `docs/chatsurfer-api.md` (REST API 4.24.0). The room read is `GET /api/chat/messages/{domainId}/{roomName}`. A 404 means the room is empty or missing. `CHAT_SURFER_INGEST_MODE` is `websocket` (STOMP 1.2 on `wss://<host>/ws/connect`) or `poll`. Development leaves reads off (`read_enabled: false` / `CHAT_SURFER_READ_ENABLED`) so the process starts without calling ChatSurfer. The path stays overridable with `CHAT_SURFER_READ_PATH`, and the default is the documented route. A scrubbed message id is removed from memory, the live snapshot, and WebSocket clients (`type: retract`). The log line is the id only.
+ChatSurfer's read, search, websocket, and data-spill contract is summarized in `docs/chatsurfer-api.md` (REST API 4.24.0). The room read is `GET /api/chat/messages/{domainId}/{roomName}`. A 404 means the room is empty or missing. `CHAT_SURFER_INGEST_MODE` is `websocket` (STOMP 1.2 on `wss://<host>/ws/connect`) or `poll`. Development leaves reads off (`read_enabled: false` / `CHAT_SURFER_READ_ENABLED`) so the process starts without calling ChatSurfer. The path stays overridable with `CHAT_SURFER_READ_PATH`, and the default is the documented route. A scrubbed message id that is already in memory is removed from memory, the live snapshot, and WebSocket clients (`type: retract`). An id the process has not stored is left alone. The id is a DEBUG line. Each spill page logs one INFO count.
 
 TACREP rooms (`chatsurfer.tacrep_rooms` or `CHAT_SURFER_TACREP_ROOMS`) and Clairvoyant report layers (`clairvoyant.report_layers`, only when Clairvoyant is enabled) are non-GPS evidence. Reports are deduplicated, keep source, layer, and message id, and can raise site confidence.
 
@@ -187,7 +187,7 @@ Activities move `pre_launch_hide` → `launch` → `hide_after_launch` → `tran
 ### Outputs
 
 - `GET /ws` sends a versioned snapshot (`navtracker.analytics` version 2) and then diffs. Version 2 is documented in `docs/analytics-document.md`. `status` on a site is operational (`unknown`, `active`, or `inactive`). `assessment` is `possible`, `probable`, or `confirmed` (`verified` is accepted on input and written as `confirmed`). `confidence_band` repeats that band and is deprecated. Sites, correlations, and evidence also include `reported_level`, `reported_phrase`, `assessed_level`, `assessed_phrase`, `assessed_confidence`, `basis`, `contributor_ids`, and `disagreement`. Diffs use `op` `upsert` or `remove` for sites, cells, routes, and tracks. A cell includes its hex `boundary` and a route includes its `points`, both as latitude, longitude pairs.
-- `tracks` on the snapshot are GPS fixes (`vehicle_id`, `lat`, `lon`, `timestamp`, `speed` in meters per second, `heading`, `origin_id`). They are bounded by `ANALYTICS_FIX_RETENTION_SECONDS` and `ANALYTICS_MAX_FIXES_PER_VEHICLE` (default 100, `0` keeps every fix that survived retention). `GET /tracks` and `GET /api/tracks` return the same array. A `retract` lists the removed tracks and drops any fix whose `origin_id` is that message id, including from the snapshot a later client receives.
+- `tracks` on the snapshot are GPS fixes (`vehicle_id`, `lat`, `lon`, `timestamp`, `speed` in meters per second, `heading`, `origin_id`). They are bounded by `ANALYTICS_FIX_RETENTION_SECONDS` and `ANALYTICS_MAX_FIXES_PER_VEHICLE` (default 100 per vehicle, `0` keeps every fix that survived retention). `GET /health` `fixes` is the length of that list. `GET /tracks` and `GET /api/tracks` return the same array. A `retract` lists the removed tracks and drops any fix whose `origin_id` is that message id, including from the snapshot a later client receives. Search and room reads page past the default ChatSurfer page of 100. `CHAT_SURFER_READ_PAGE_SIZE` is that page size (1..1000), not the number of fixes kept.
 - `GET /ogc` is an OGC API - Features landing page. Collections are sites, cells, routes, tracks, evidence, and itineraries. Item requests accept `bbox` and `datetime`.
 - `GET /geojson`, `GET /heatmap`, and `GET /kml` export the current picture. `GET /kml/networklink` is a KML NetworkLink pointed at `/kml`.
 - `GET /api/sites` and `GET /sites` return the same site fields: `status`, `assessment`, `confidence`, `types`, the deprecated `confidence_band`, and the reported versus assessed level fields. `GET /v1/events/correlations` includes those level fields on each group.
@@ -200,6 +200,35 @@ Activities move `pre_launch_hide` → `launch` → `hide_after_launch` → `tran
 OGC SensorThings, WMS/WMTS, and vector tiles are not implemented.
 
 `docker compose --profile frontend up analytics-frontend` serves `analytics/frontend/index.html` on port 8081. Open `http://localhost:8081/?token=dev` when the read token is `dev`. That page reads `/ws` and `/routing` on port 8080. It lists sites and tracks from the snapshot. NavTracker does not POST documents to another program. The map in TransloadOracle is that program's screen on port 3000, not this page.
+
+### Analytics limits
+
+The environment variable overrides the YAML key, then the default. `python -m analytics.main` loads `.env` from the working directory and from the repository root, and does not replace a variable already set in that window. Docker Compose injects `.env` on its own. Startup logs `Analytics limits backfill_minutes=... fix_retention_seconds=... max_fixes_per_vehicle=... chat_page_size=...`.
+
+| Variable | YAML key | Default |
+| --- | --- | --- |
+| `CHAT_SURFER_BACKFILL_MINUTES` | `chatsurfer.backfill_minutes` | `60` |
+| `CHAT_SURFER_READ_PAGE_SIZE` | `chatsurfer.read_page_size` | `100` |
+| `ANALYTICS_FIX_RETENTION_SECONDS` | `analytics.fix_retention_seconds` | `86400` |
+| `ANALYTICS_MAX_FIXES_PER_VEHICLE` | `analytics.max_fixes_per_vehicle` | `100` |
+
+`CHAT_SURFER_BACKFILL_MINUTES` is the startup search lookback. `0` skips search. `57600` is 40 days. `CHAT_SURFER_READ_PAGE_SIZE` is how many messages one search or `numAfter` request asks for. Room list and data-spill `size` stay at most 100 and the client keeps requesting the next page. `ANALYTICS_FIX_RETENTION_SECONDS` drops fixes older than that many seconds before each vehicle's newest fix. `0` keeps every timestamp. `3024000` is 35 days. `ANALYTICS_MAX_FIXES_PER_VEHICLE` then keeps that many newest fixes for each vehicle. `0` keeps every fix that survived retention. The default `100` is per vehicle.
+
+PowerShell, for this window only:
+
+```powershell
+$env:CHAT_SURFER_BACKFILL_MINUTES="57600"
+$env:ANALYTICS_FIX_RETENTION_SECONDS="3024000"
+$env:ANALYTICS_MAX_FIXES_PER_VEHICLE="5000"
+python -m analytics.main
+```
+
+```bash
+export CHAT_SURFER_BACKFILL_MINUTES=57600
+export ANALYTICS_FIX_RETENTION_SECONDS=3024000
+export ANALYTICS_MAX_FIXES_PER_VEHICLE=5000
+python -m analytics.main
+```
 
 ## Consumers
 

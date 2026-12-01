@@ -309,12 +309,40 @@ curl.exe http://localhost:8080/health
 curl -sS http://localhost:8080/health
 ```
 
-`fixes` is how many GPS fixes are in memory. `ingest.chat.mode` is
-`disabled` when `CHAT_SURFER_READ_ENABLED` is not true, `websocket` while
-the ChatSurfer socket is the source, and `poll` after failover or when
-`CHAT_SURFER_INGEST_MODE=poll`. `ingest.chat.rooms` maps each room to
-`pending` (no completed read yet), `ok`, `empty_or_missing` (HTTP 404),
-`disabled`, or `error:<status>`.
+`fixes` is how many GPS fixes are in memory after retention and the
+per-vehicle cap. It is not a page size. A value that stays at 100 means
+ingest stopped after one ChatSurfer page; the startup log
+`Analytics limits` shows the limits that were actually loaded.
+`ingest.chat.mode` is `disabled` when `CHAT_SURFER_READ_ENABLED` is not
+true, `websocket` while the ChatSurfer socket is the source, and `poll`
+after failover or when `CHAT_SURFER_INGEST_MODE=poll`. `ingest.chat.rooms`
+maps each room to `pending` (no completed read yet), `ok`,
+`empty_or_missing` (HTTP 404), `disabled`, or `error:<status>`.
+
+`CHAT_SURFER_BACKFILL_MINUTES` is the search lookback (`0` skips search;
+`57600` is 40 days). `ANALYTICS_FIX_RETENTION_SECONDS` drops fixes older
+than that many seconds before each vehicle's newest fix (`0` keeps every
+timestamp; `3024000` is 35 days). `ANALYTICS_MAX_FIXES_PER_VEHICLE` then
+keeps that many newest fixes for each vehicle (`0` keeps every fix that
+survived retention; the default `100` is per vehicle, so twelve vehicles
+can hold 1200). `CHAT_SURFER_READ_PAGE_SIZE` is only how many messages
+one search or `numAfter` request asks for (1..1000, default 100). Room
+list and data-spill `size` stay at most 100 and keep requesting the next
+page. Environment overrides YAML, then the default. `python -m analytics.main` loads `.env` from the working directory and from the repository root. A variable already set in that window is kept.
+
+```powershell
+$env:CHAT_SURFER_BACKFILL_MINUTES="57600"
+$env:ANALYTICS_FIX_RETENTION_SECONDS="3024000"
+$env:ANALYTICS_MAX_FIXES_PER_VEHICLE="5000"
+python -m analytics.main
+```
+
+```bash
+export CHAT_SURFER_BACKFILL_MINUTES=57600
+export ANALYTICS_FIX_RETENTION_SECONDS=3024000
+export ANALYTICS_MAX_FIXES_PER_VEHICLE=5000
+python -m analytics.main
+```
 
 ### Tracks
 
@@ -331,11 +359,11 @@ curl -sS -H "Authorization: Bearer dev" http://localhost:8080/api/tracks
 ### Env, without printing secrets
 
 ```powershell
-Select-String -Path .env -Pattern "^(CHAT_SURFER_READ_ENABLED|CHAT_SURFER_NICKNAME|CHAT_SURFER_ENCRYPTION_REQUIRED|CHAT_SURFER_ROOM_NAME|CHAT_SURFER_BACKFILL_MINUTES|ANALYTICS_READ_TOKEN|ANALYTICS_CHAT_SURFER_NICKNAME)="
+Select-String -Path .env -Pattern "^(CHAT_SURFER_READ_ENABLED|CHAT_SURFER_NICKNAME|CHAT_SURFER_ENCRYPTION_REQUIRED|CHAT_SURFER_ROOM_NAME|CHAT_SURFER_BACKFILL_MINUTES|CHAT_SURFER_READ_PAGE_SIZE|ANALYTICS_FIX_RETENTION_SECONDS|ANALYTICS_MAX_FIXES_PER_VEHICLE|ANALYTICS_READ_TOKEN|ANALYTICS_CHAT_SURFER_NICKNAME)="
 ```
 
 ```bash
-grep -E '^(CHAT_SURFER_READ_ENABLED|CHAT_SURFER_NICKNAME|CHAT_SURFER_ENCRYPTION_REQUIRED|CHAT_SURFER_ROOM_NAME|CHAT_SURFER_BACKFILL_MINUTES|ANALYTICS_READ_TOKEN|ANALYTICS_CHAT_SURFER_NICKNAME)=' .env
+grep -E '^(CHAT_SURFER_READ_ENABLED|CHAT_SURFER_NICKNAME|CHAT_SURFER_ENCRYPTION_REQUIRED|CHAT_SURFER_ROOM_NAME|CHAT_SURFER_BACKFILL_MINUTES|CHAT_SURFER_READ_PAGE_SIZE|ANALYTICS_FIX_RETENTION_SECONDS|ANALYTICS_MAX_FIXES_PER_VEHICLE|ANALYTICS_READ_TOKEN|ANALYTICS_CHAT_SURFER_NICKNAME)=' .env
 ```
 
 ### One window for analytics, another for the worker
@@ -409,7 +437,14 @@ That page talks to port 8080. It is not the TransloadOracle map.
 | `ChatSurfer websocket open` then `ChatSurfer STOMP connected` | The socket finished the handshake and the STOMP `CONNECTED` frame. |
 | `ChatSurfer websocket failure attempt=N reason=...` | The socket failed. `reason` is the exception type, message, and close code and reason when the peer sent them. |
 | `Ingestion mode switch: websocket -> poll` | Five failures (or `CHAT_SURFER_FAILOVER_MAX_ATTEMPTS`) and REST polling has taken over. A later `poll -> websocket` means a probe stayed up. |
-| `ChatSurfer backfill failed` with `field_errors=` | `POST /api/chatsearch/messages/search` was refused. `field_errors` names the field and the validation message. `rejectedValue` is not logged. |
+| `Analytics limits backfill_minutes=... fix_retention_seconds=... max_fixes_per_vehicle=... chat_page_size=...` | The limits this process loaded. Environment wins over YAML. |
+| `ChatSurfer backfill room=... pages=... messages=...` | Search pages fetched for the lookback, and how many messages those pages contained. |
+| `ChatSurfer room read room=... pages=... messages=...` | Room list, or a forward poll that took more than one page. |
+| `ChatSurfer scrub page=... ids=... retracted=...` | One data-spill page. `retracted` is how many of those ids were in memory. |
+| `scrubbed <id>` at DEBUG | That id was retracted, or it was on a spill page and was not stored. |
+| `ChatSurfer backfill failed` with `field_errors=` | `POST /api/chatsearch/messages/search` was refused. `field_errors` names the field and the validation message. `rejectedValue` is not logged. `roomFilter.domains` NotEmpty means the domains map was missing. |
+| `ChatSurfer STOMP heart-beat while waiting for CONNECTED` | The WebSocket is open and `CONNECTED` has not arrived yet. The client sends a newline and keeps waiting, up to 30 seconds. |
+| `ChatSurfer STOMP connected elapsed=` | The STOMP handshake finished. The startup search has already run. |
 | `navtracker.positions` `decision=publish` | The worker accepted a fix and is publishing it. `duplicate` and `drop` are the other decisions. |
 
 ### Map refresh
@@ -428,7 +463,7 @@ python -m pytest
 Focused cases:
 
 ```text
-python -m pytest tests/test_tacrep_mvr.py tests/test_dev_replay.py tests/test_navixy_parse.py tests/test_envfile.py
+python -m pytest tests/test_chat_paging.py tests/test_envfile.py tests/test_tacrep_mvr.py tests/test_dev_replay.py tests/test_navixy_parse.py
 ```
 
 ## Not in this pass

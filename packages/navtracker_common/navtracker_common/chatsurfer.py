@@ -12,7 +12,7 @@ from navtracker_common.crypto import CryptoHandler
 from navtracker_common.errors import PublicationError
 from navtracker_common.limiter import RateLimiter
 from navtracker_common.publication import OutboundMessage
-from navtracker_common.timeutil import format_zulu
+from navtracker_common.timeutil import ensure_utc, format_zulu
 
 logger = logging.getLogger(__name__)
 
@@ -163,6 +163,8 @@ class ChatRoomMessage:
 
 
 class ChatSurferApiClient:
+    # Room and search reads walk every page. Test doubles leave this unset.
+    supports_room_paging = True
     read_spec: ChatReadSpec
     rate_remaining: int | None
     rate_limit_total: int | None
@@ -324,13 +326,21 @@ class ChatSurferApiClient:
         *,
         since: str | None = None,
         limit: int = 100,
+        page: int | None = None,
+        num_before: int = 0,
     ) -> list[ChatRoomMessage]:
-        """Read one room, or messages after ``since`` once an id is known.
+        """Read one page of a room.
 
-        A 404 on the room route means the room does not exist or has no
-        messages. That raises ``ChatReadError`` with ``kind="empty"`` and
-        is not a failure. A 404 on the by-id page means there is nothing
-        newer and returns an empty list.
+        With no ``since``, ``page`` sends ``page`` and ``size`` query
+        parameters (``size`` is 1..100, the same bound as data spill).
+        Without ``page`` the route is called with no query. A 404 on that
+        route means the room does not exist or has no messages. That raises
+        ``ChatReadError`` with ``kind="empty"`` and is not a failure.
+
+        With ``since``, the by-id route is
+        ``numAfter`` / ``numBefore`` (each 0..1000). ``num_before`` walks
+        older messages and sends ``numAfter=0``. A 404 on that route means
+        the id was not found and returns an empty list.
         """
 
         spec = self.read_spec
@@ -341,16 +351,24 @@ class ChatSurferApiClient:
             raise ChatReadError(str(exc), kind="unavailable") from exc
         if since:
             path = spec.page_path.format(messageId=quote(since, safe=""))
+            before = _page_size(num_before, 1000) if num_before else 0
+            after = 0 if before else page_size
             response = await self._send(
                 "get",
                 path,
-                params={"numAfter": str(page_size), "numBefore": "0"},
+                params={"numAfter": str(after), "numBefore": str(before)},
             )
             if response.status_code == 404:
                 return []
         else:
             path = _room_path(spec.path, self.domain_id, room_name)
-            response = await self._send("get", path)
+            params = None
+            if page is not None:
+                params = {
+                    "page": str(min(1000, max(1, page))),
+                    "size": str(min(100, page_size)),
+                }
+            response = await self._send("get", path, params=params)
             if response.status_code == 404:
                 logger.debug(
                     "ChatSurfer room empty or missing path=%s room=%s",
@@ -363,6 +381,16 @@ class ChatSurferApiClient:
                     path=path,
                     kind="empty",
                 )
+            if page is not None and response.status_code == 400:
+                # page/size may be unsupported. The caller retries without it.
+                code, _message, fields = _error_fields(response)
+                raise ChatReadError(
+                    f"ChatSurfer HTTP 400 code={code}",
+                    status_code=400,
+                    path=path,
+                    kind="http",
+                    field_errors=fields,
+                )
         self._raise_for_status(response, path)
         return self._messages_from(response, room_name, path)
 
@@ -374,12 +402,19 @@ class ChatSurferApiClient:
         end: datetime,
         limit: int = 100,
         cursor: str = "",
+        search_after: object = None,
+        page: int = 0,
         time_filter: dict[str, object] | None = None,
         include_private: bool = True,
     ) -> dict[str, object]:
-        """One page of ``POST /api/chatsearch/messages/search``."""
+        """One page of ``POST /api/chatsearch/messages/search``.
 
-        page = _page_size(limit, 1000)
+        ``page`` >= 1 adds ``page`` and ``size`` query parameters, the same
+        pair data spill uses. ``size`` is capped at 100. ``cursor`` and
+        ``searchAfter`` stay in the JSON body. The caller walks pages.
+        """
+
+        page_limit = _page_size(limit, 1000)
         try:
             room_name = self.active_room(room_name)
         except RuntimeError as exc:
@@ -388,18 +423,39 @@ class ChatSurferApiClient:
             "startDateTime": _iso(start),
             "endDateTime": _iso(end),
         }
-        # roomFilter values are arrays of room names. A DomainFilterDetail
-        # object ({"properties": [...]}) is a field validation error (HTTP 400).
+        # ``domains`` is required. A missing or empty map is HTTP 400
+        # ``roomFilter.domains`` NotEmpty. Each value is an array of room
+        # names. A DomainFilterDetail object ({"properties": [...]}) is a
+        # type error.
         payload: dict[str, object] = {
-            "roomFilter": {self.domain_id: [room_name]},
+            "roomFilter": search_room_filter(self.domain_id, room_name),
             "timeFilter": window,
-            "limit": page,
+            "limit": page_limit,
             "includePrivateRooms": include_private,
             "requestGeoTags": True,
         }
         if cursor:
             payload["cursor"] = cursor
-        response = await self._send("post", SEARCH_PATH, json_body=payload)
+        if search_after not in (None, "", []):
+            payload["searchAfter"] = search_after
+        query = None
+        if page >= 1:
+            query = {
+                "page": str(min(1000, page)),
+                "size": str(min(100, page_limit)),
+            }
+        response = await self._send("post", SEARCH_PATH, params=query, json_body=payload)
+        if page >= 1 and response.status_code == 400:
+            # A server that rejects page/size still accepts the documented body.
+            # The caller drops the query and slides the time window instead.
+            code, _message, fields = _error_fields(response)
+            raise ChatReadError(
+                f"ChatSurfer HTTP 400 code={code}",
+                status_code=400,
+                path=SEARCH_PATH,
+                kind="http",
+                field_errors=fields,
+            )
         self._raise_for_status(response, SEARCH_PATH)
         body = _json_object(response, SEARCH_PATH)
         if not isinstance(body, dict):
@@ -507,7 +563,12 @@ class ChatSurferApiClient:
         url = f"{self.base_url}{path}"
         try:
             if method == "post":
-                response = await self.client.post(url, json=json_body)
+                # Omit params unless a page query is set. Test doubles and
+                # the documented search body do not require the argument.
+                if params:
+                    response = await self.client.post(url, json=json_body, params=params)
+                else:
+                    response = await self.client.post(url, json=json_body)
             else:
                 response = await self.client.get(url, params=params)
         except asyncio.CancelledError:
@@ -856,6 +917,223 @@ def _geo_points(value: object) -> tuple[tuple[float, float], ...]:
             latitude = float(coordinates[1])
             points.append((latitude, longitude))
     return tuple(points)
+
+
+_SEARCH_LIST_KEYS = ("messages", "content", "results", "chatMessages")
+_SEARCH_TOTAL_KEYS = ("total", "totalElements", "totalHits", "totalCount")
+_SEARCH_TOKEN_KEYS = (
+    ("nextCursorMark", "cursor"),
+    ("cursorMark", "cursor"),
+    ("nextSearchAfter", "search_after"),
+    ("searchAfter", "search_after"),
+)
+
+
+@dataclass(frozen=True)
+class SearchStep:
+    """The next search request, or ``done`` when the window is exhausted."""
+
+    done: bool
+    cursor: str = ""
+    search_after: object = None
+    page: int = 0
+    use_page: bool = False
+    page_ignored: bool = False
+    start: datetime | None = None
+    end: datetime | None = None
+    time_filter: dict[str, object] | None = None
+
+
+def search_room_filter(domain_id: str, room_name: str) -> dict[str, object]:
+    """``roomFilter`` for ``POST /api/chatsearch/messages/search``.
+
+    ChatSurfer 4.24 requires ``domains``: a map of domain id to room names.
+    The live server answers ``roomFilter.domains`` NotEmpty when that map
+    is missing. The domain id and room name come from configuration.
+    """
+
+    return {"domains": {domain_id: [room_name]}}
+
+
+def search_message_entries(body: object) -> list[object]:
+    """Messages from a search body. Several list keys are accepted."""
+
+    if isinstance(body, list):
+        return list(body)
+    if not isinstance(body, dict):
+        return []
+    for key in _SEARCH_LIST_KEYS:
+        raw = body.get(key)
+        if isinstance(raw, list):
+            return list(raw)
+    return []
+
+
+def search_total(body: object) -> int | None:
+    """Reported hit count, when the body carries one."""
+
+    if not isinstance(body, dict):
+        return None
+    for key in _SEARCH_TOTAL_KEYS:
+        value = body.get(key)
+        if isinstance(value, bool) or value is None:
+            continue
+        if isinstance(value, int):
+            return value
+        if isinstance(value, float) and value.is_integer():
+            return int(value)
+        if isinstance(value, str) and value.strip().isdigit():
+            return int(value.strip())
+    return None
+
+
+def search_page_token(body: object) -> tuple[object, str]:
+    """Continuation token and its kind (``cursor`` or ``search_after``).
+
+    ``*`` and a blank string mean there is no further page.
+    """
+
+    if not isinstance(body, dict):
+        return "", ""
+    for key, kind in _SEARCH_TOKEN_KEYS:
+        value = body.get(key)
+        if isinstance(value, str):
+            text = value.strip()
+            if text and text != "*":
+                return text, kind
+        elif isinstance(value, list) and value:
+            return value, kind
+    return "", ""
+
+
+def slide_search_window(
+    start: datetime,
+    end: datetime,
+    stamps: list[datetime],
+) -> tuple[datetime, datetime] | None:
+    """Move the search window to the edge this page did not reach.
+
+    A page that sits on the end of the window walks backward: the next
+    ``end`` is the oldest timestamp in the page. A page that sits on the
+    start walks forward. Times are truncated to whole seconds, matching
+    ``YYYY-MM-DDTHH:MM:SSZ``. ``None`` means the window did not move.
+    """
+
+    if not stamps:
+        return None
+    start = ensure_utc(start).replace(microsecond=0)
+    end = ensure_utc(end).replace(microsecond=0)
+    moments = [ensure_utc(item).replace(microsecond=0) for item in stamps]
+    oldest = min(moments)
+    newest = max(moments)
+    if newest < start or oldest > end:
+        return None
+    gap_end = (end - newest).total_seconds()
+    gap_start = (oldest - start).total_seconds()
+    if gap_end <= gap_start:
+        if oldest <= start or oldest >= end:
+            return None
+        return start, oldest
+    if newest >= end or newest <= start:
+        return None
+    return newest, end
+
+
+def next_search_step(
+    body: object,
+    *,
+    limit: int,
+    cursor: str,
+    search_after: object,
+    page: int,
+    use_page: bool,
+    page_ignored: bool,
+    window_start: datetime,
+    window_end: datetime,
+    seen_count: int,
+    new_count: int,
+    stamps: list[datetime],
+    seen_tokens: set[str],
+    time_filter: dict[str, object] | None,
+) -> SearchStep:
+    """Choose the next search page.
+
+    Order is cursor, ``searchAfter``, then ``page``/``size`` while the page
+    is full and ``total`` is not reached, then a time-window slide.
+    ``seen_tokens`` records tokens already followed so a repeated cursor stops.
+    """
+
+    raw_count = len(search_message_entries(body))
+    total = search_total(body)
+    if isinstance(body, dict):
+        returned = body.get("searchTimeFilter")
+        if isinstance(returned, dict):
+            time_filter = {str(key): value for key, value in returned.items()}
+    # An empty page is the end. ``total`` stops the walk only when it is
+    # larger than one page, so a body that reports ``total`` equal to the
+    # page size (often 100) is not treated as the whole history.
+    if raw_count == 0:
+        return SearchStep(done=True, page_ignored=page_ignored)
+    if total is not None and total > limit and seen_count >= total:
+        return SearchStep(done=True, page_ignored=page_ignored)
+
+    token, kind = search_page_token(body)
+    token_key = _token_key(kind, token) if kind else ""
+    if kind and token_key not in seen_tokens and token != cursor and token != search_after:
+        seen_tokens.add(token_key)
+        if kind == "cursor" and isinstance(token, str):
+            return SearchStep(
+                done=False,
+                cursor=token,
+                page_ignored=page_ignored,
+                time_filter=time_filter,
+            )
+        return SearchStep(
+            done=False,
+            search_after=token,
+            page_ignored=page_ignored,
+            time_filter=time_filter,
+        )
+
+    if total is not None and total > limit and seen_count >= total:
+        return SearchStep(done=True, page_ignored=page_ignored)
+    full = limit > 0 and raw_count >= limit
+    if not full:
+        return SearchStep(done=True, page_ignored=page_ignored)
+    if not page_ignored and (new_count > 0 or not use_page):
+        next_page = (page or 1) + 1
+        if next_page <= 1000:
+            return SearchStep(
+                done=False,
+                page=next_page,
+                use_page=True,
+                time_filter=time_filter,
+            )
+    page_ignored = True
+    slid = slide_search_window(window_start, window_end, stamps)
+    if slid is None:
+        return SearchStep(done=True, page_ignored=True)
+    start, end = slid
+    merged: dict[str, object] = dict(time_filter or {})
+    merged["startDateTime"] = format_zulu(start)
+    merged["endDateTime"] = format_zulu(end)
+    return SearchStep(
+        done=False,
+        page_ignored=True,
+        start=start,
+        end=end,
+        time_filter=merged,
+    )
+
+
+def _token_key(kind: str, token: object) -> str:
+    if isinstance(token, str):
+        return kind + ":" + token
+    try:
+        rendered = json.dumps(token, separators=(",", ":"), default=str)
+    except TypeError:
+        rendered = str(token)
+    return kind + ":" + rendered
 
 
 def backfill_window(minutes: float, now: datetime) -> tuple[datetime, datetime]:

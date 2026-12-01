@@ -250,7 +250,7 @@ def test_publish_and_read_use_the_encrypted_room() -> None:
     assert report_read.endswith("/api/chat/messages/domain/room-sitrep-ingest")
     search = http.calls[4][2]
     assert isinstance(search, dict)
-    assert search["roomFilter"] == {"domain": ["room-adhoc-ingest"]}
+    assert search["roomFilter"] == {"domains": {"domain": ["room-adhoc-ingest"]}}
 
     plain_http = _Http()
     plain_http.post_result = _Response(204, None)
